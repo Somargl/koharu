@@ -50,7 +50,6 @@ import {
   SEMIBOLD,
   cellOf,
   faceIn,
-  faceOf,
   heaviest,
   scriptOfText,
   usableFontWeights,
@@ -121,16 +120,15 @@ export function TypeBar() {
     () => placed.filter((place) => !isLockedLayer(place)).map(({ layer }) => layer),
     [placed],
   )
-  const current = targets[0]
-  const lettering: Text | null = current ? letteringOf(current) : null
-  // What the first text's kernel gives it where its own style sets nothing; a new text being typed
-  // has no language yet, which reads as Latin.
-  const face = useMemo(
-    () => (lettering ? faceOf(lettering, styles) : faceIn('Latn', null, styles)),
-    [lettering, styles],
-  )
-  const defaultFont = face.family ?? FALLBACK_FONT
   const typing = useKoharuStore((state) => state.typing)
+  const current = typing ? targets.find((layer) => layer.id === typing.layer) : targets[0]
+  const lettering: Text | null = current ? letteringOf(current) : null
+  // Until commit the page still has the old text, or no text at all. Follow the canvas,
+  // including the characters being composed by the input method.
+  const script = useMemo(
+    () => typing?.script ?? (lettering ? scriptOfText(lettering) : 'Latn'),
+    [typing?.script, lettering],
+  )
   // The newest style asked for shows on the first target until the page is read with it.
   const restyle = useMutation({
     mutationFn: (edit: { layer: LayerId; style: TextStyle; targets: Layer[]; patch: TextStyle }) =>
@@ -153,6 +151,8 @@ export function TypeBar() {
     ...drafted,
     chars: { ...shared.chars, ...drafted?.chars },
   }
+  const face = useMemo(() => faceIn(script, style.kernel, styles), [script, style.kernel, styles])
+  const defaultFont = face.family ?? FALLBACK_FONT
   const chars = style.chars ?? {}
   const mixed = new Set(shared.mixed.filter((key) => drafted?.chars?.[key] === undefined))
   // A box and a path fit their text alike, a balloon's translation in a path; point text has no fit.
@@ -258,7 +258,6 @@ export function TypeBar() {
    * match does, which every text of that style then takes. */
   const updateToMatch = () => {
     if (!lettering || !kernel) return
-    const script = scriptOfText(lettering)
     const style = cellOf(kernel, script, styles)
     const chars = lettering.style?.chars
     send(updateStyle, editable, kernel, script, {

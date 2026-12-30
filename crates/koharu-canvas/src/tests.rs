@@ -2369,6 +2369,31 @@ fn typed_text(content: Value) -> Vec<Value> {
 }
 
 #[test]
+fn typing_reports_the_script_of_the_shown_text() -> anyhow::Result<()> {
+    use crate::typing::{Typing, Way};
+
+    let dir = tempfile::tempdir()?;
+    let session = Session::create(dir.path().join("test.khr"), koharu_scene::Meta::default())?;
+    let mut typing =
+        Typing::new_text(&RENDERER, &session.project(), koharu_scene::Text::default())?;
+    let initial = typing.typed();
+    assert_eq!(initial.script, Some("Latn".parse()?));
+
+    typing.insert("… дева")?;
+    let current = typing.typed();
+    assert_eq!(current.script, Some("Cyrl".parse()?));
+    assert_eq!(current.chars, initial.chars);
+    typing.retrace(Way::Back)?;
+    assert_eq!(typing.typed(), initial);
+
+    typing.compose("かな", None)?;
+    assert_eq!(typing.typed().script, Some("Jpan".parse()?));
+    typing.compose("", None)?;
+    assert_eq!(typing.typed(), initial);
+    Ok(())
+}
+
+#[test]
 fn escape_or_an_empty_commit_adds_no_text() {
     let Some(mut fixture) = unscaled(Vec::new()) else {
         return;

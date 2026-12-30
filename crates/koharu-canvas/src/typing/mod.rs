@@ -854,6 +854,7 @@ impl Typing {
         };
         Typed {
             layer: self.target(),
+            script: self.lettering.script,
             chars,
             mixed,
             base: self.base().map(|base| RubyBase {

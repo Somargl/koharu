@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
 import { TypeBar } from '@/components/editor/TypeBar'
-import { fontsKey, pageKey, preferencesKey, queryClient } from '@/lib/queries'
+import { fontsKey, pageKey, preferencesKey, projectKey, queryClient } from '@/lib/queries'
 import { setStyle } from '@/lib/scene'
 import { useKoharuStore } from '@/lib/store'
 import { commands, type Change, type Layer, type Op, type Value } from '@koharu/ipc/protocol'
@@ -89,6 +89,47 @@ const translated = (layer: string, frame: 'box' | 'path', fit: string): Op => ({
   op: 'update_layer',
   layer,
   patch: { translation: { frame: { [frame]: { fit } } } },
+})
+
+describe('type bar while typing', () => {
+  it.each([
+    [null, 'Latin', 'Cyrillic'],
+    ['caption', 'Caption Latin', 'Caption Cyrillic'],
+  ] as const)('follows the live script before committing layer %s', (layer, latin, cyrillic) => {
+    queryClient.setQueryData(projectKey, {
+      meta: {
+        styles: {
+          antique: { Latn: { family: 'Latin' }, Cyrl: { family: 'Cyrillic' } },
+          fangsong: { Latn: { family: 'Caption Latin' }, Cyrl: { family: 'Caption Cyrillic' } },
+        },
+      },
+    })
+    const typing = { layer, chars: {}, mixed: [], base: null, annotating: false, script: 'Latn' }
+    useKoharuStore.setState({ typing, tool: 'text' })
+    showBar(
+      layer
+        ? [
+            {
+              ...base,
+              id: layer,
+              name: layer,
+              kind: 'text',
+              content,
+              style: { kernel: 'fangsong' },
+            },
+          ]
+        : [],
+    )
+    const picker = screen.getByTestId('type-font-picker')
+    expect(picker).toHaveTextContent(latin)
+    const live = { ...typing, script: 'Cyrl' }
+    act(() => useKoharuStore.setState({ typing: live }))
+    expect(picker).toHaveTextContent(cyrillic)
+    act(() => useKoharuStore.setState({ typing: { ...live, chars: { family: 'Custom' } } }))
+    expect(picker).toHaveTextContent('Custom')
+    act(() => useKoharuStore.setState({ typing }))
+    expect(picker).toHaveTextContent(latin)
+  })
 })
 
 describe('type bar font size', () => {

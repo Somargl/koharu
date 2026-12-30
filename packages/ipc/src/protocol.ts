@@ -1524,6 +1524,8 @@ export type TranslatorConfig = {
 export type Typed = {
   /**  The layer typed into; `None` for a new text the commit adds. */
   layer: LayerId | null
+  /**  The style column the renderer chose for the text as it appears now. */
+  script: string | null
   /**
    *  Each value the selected characters share, the text's style under
    *  their marks; at a caret, the next character's.

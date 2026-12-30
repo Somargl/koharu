@@ -61,8 +61,8 @@ fn text_script(text: &Text) -> Option<Script> {
 /// or italic: its kernel's style in `project` for its script, with what that
 /// leaves out from antique's, and antique's for a text with no kernel. And the
 /// families its glyphs fall back on: the project's antique family for its
-/// script, then Latin's.
-fn lettered<'t>(project: &Project, text: &'t Text) -> (Cow<'t, Text>, Vec<String>) {
+/// script, then Latin's. Keep the chosen script for the type bar.
+fn lettered<'t>(project: &Project, text: &'t Text) -> (Cow<'t, Text>, Vec<String>, Option<Script>) {
     let face = |kernel: Kernel, script: Script| {
         let face = (project.meta().styles.get(&kernel)).and_then(|faces| faces.get(&script));
         face.map_or_else(CharStyle::default, |face| CharStyle {
@@ -83,11 +83,11 @@ fn lettered<'t>(project: &Project, text: &'t Text) -> (Cow<'t, Text>, Vec<String
         .flatten()
         .collect();
     if chars == text.style.chars {
-        return (Cow::Borrowed(text), families);
+        return (Cow::Borrowed(text), families, script);
     }
     let mut text = text.clone();
     text.style.chars = chars;
-    (Cow::Owned(text), families)
+    (Cow::Owned(text), families, script)
 }
 
 /// Renders pages. Cloning it shares its retained content.
@@ -211,7 +211,7 @@ impl Renderer {
         layer: LayerId,
         text: &Text,
     ) -> Result<Option<ResolvedText>> {
-        let (text, families) = lettered(project, text);
+        let (text, families, _) = lettered(project, text);
         Ok(retained::laid(layer, &text, &families)?.map(|layout| layout.resolved))
     }
 
@@ -219,8 +219,9 @@ impl Renderer {
     /// out, for typing into it; a content and style laid out once, as a
     /// render keeps them.
     pub fn lettering(&self, project: &Project, layer: LayerId, text: &Text) -> Result<Lettering> {
-        Lettering::of(text, |text| {
-            Ok(match self.text(project, layer, text)? {
+        let (text, families, script) = lettered(project, text);
+        Lettering::of(&text, script, |text| {
+            Ok(match self.retain_text(layer, text, &families)? {
                 Some(Content::Text(layout)) => Some(layout),
                 _ => None,
             })
@@ -339,7 +340,7 @@ mod tests {
         let mut text: Text = serde_json::from_value(json!({
             "content": "… 42 дева", "style": {"kernel": "fangsong", "chars": {"weight": 700}}
         }))?;
-        let (resolved, fallback) = lettered(&project, &text);
+        let (resolved, fallback, _) = lettered(&project, &text);
         assert_eq!(resolved.style.chars.family.as_deref(), Some("PT Serif"));
         assert_eq!(resolved.style.chars.weight, Some(700));
         assert_eq!(resolved.language, LanguageIdentifier::UNKNOWN);

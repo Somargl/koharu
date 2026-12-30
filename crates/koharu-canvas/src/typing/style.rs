@@ -2,7 +2,7 @@
 //! selection, as Photoshop's Character panel shows it, a value the selected
 //! characters don't share left empty; and the base its ruby would go over.
 
-use koharu_scene::{CharStyle, LayerId};
+use koharu_scene::{CharStyle, LayerId, Script};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -50,6 +50,9 @@ pub struct RubyBase {
 pub struct Typed {
     /// The layer typed into; `None` for a new text the commit adds.
     pub layer: Option<LayerId>,
+    /// The style column the renderer chose for the text as it appears now.
+    #[specta(type = Option<String>)]
+    pub script: Option<Script>,
     /// Each value the selected characters share, the text's style under
     /// their marks; at a caret, the next character's.
     pub chars: CharStyle,

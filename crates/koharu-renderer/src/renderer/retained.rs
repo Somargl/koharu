@@ -136,7 +136,17 @@ impl Renderer {
         id: LayerId,
         layer: &Text,
     ) -> Result<Option<Content>> {
-        let (layer, families) = super::lettered(project, layer);
+        let (layer, families, _) = super::lettered(project, layer);
+        self.retain_text(id, &layer, &families)
+    }
+
+    /// One cache for the page and the text being edited, both with their face resolved.
+    pub(super) fn retain_text(
+        &self,
+        id: LayerId,
+        layer: &Text,
+        families: &[String],
+    ) -> Result<Option<Content>> {
         // The transform places the layout when it's drawn, so moving a text
         // keeps its layout. Naming every field fails to build when one is
         // added, until the key says whether it counts.
@@ -147,10 +157,10 @@ impl Renderer {
             direction,
             language,
             transform: _,
-        } = &*layer;
-        let key = canonical(&(content, style, frame, direction, language, &families))?;
+        } = layer;
+        let key = canonical(&(content, style, frame, direction, language, families))?;
         self.retain(key, || {
-            let layout = laid(id, &layer, &families)?;
+            let layout = laid(id, layer, families)?;
             Ok(layout.map(|layout| Content::Text(Arc::new(layout))))
         })
     }

@@ -6,7 +6,7 @@
 use std::{ops::Range, sync::Arc};
 
 use anyhow::{Context as _, Result};
-use koharu_scene::{Direction, Projection, Text};
+use koharu_scene::{Direction, Projection, Script, Text};
 use kurbo::{Line, Point, Rect};
 
 use super::{
@@ -147,6 +147,8 @@ impl Cluster {
 #[derive(Clone)]
 pub struct Lettering {
     layout: Arc<TextLayout>,
+    /// The style column chosen before resolving individual glyphs.
+    pub script: Option<Script>,
     /// It has no characters, so it's laid out as one space, which draws
     /// nothing, for where its caret goes.
     empty: bool,
@@ -157,6 +159,7 @@ impl Lettering {
     /// `text` laid out by `lay`, which lays a text out as a render does.
     pub(crate) fn of(
         text: &Text,
+        script: Option<Script>,
         lay: impl FnOnce(&Text) -> Result<Option<Arc<TextLayout>>>,
     ) -> Result<Self> {
         let empty = text.content.text().is_empty();
@@ -170,6 +173,7 @@ impl Lettering {
         .context("a text with characters has a layout")?;
         Ok(Self {
             layout,
+            script,
             empty,
             vertical: text.direction == Direction::Vertical,
         })
@@ -372,7 +376,7 @@ mod tests {
             direction,
             ..Text::default()
         };
-        Lettering::of(&text, |text| {
+        Lettering::of(&text, None, |text| {
             Ok(layout(text, |_, _| Ok(vec![font.clone()]))?.map(Arc::new))
         })
         .expect("a lettering")
