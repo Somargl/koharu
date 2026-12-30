@@ -58,6 +58,21 @@ const RADIUS: u32 = 5;
 /// Pixels of the page.
 type Pixels = Vec<(u32, u32)>;
 
+/// Samples shared by the possible paper shades of a tight balloon.
+struct StrokeSamples<'a> {
+    ring: &'a [(u32, u32)],
+    points: &'a [(u32, u32)],
+    exterior: &'a [(u32, u32)],
+    background: [u8; 3],
+    grain: u8,
+    separate: bool,
+}
+
+/// Largest difference in any one colour channel.
+fn distance(a: [u8; 3], b: [u8; 3]) -> u8 {
+    (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+}
+
 /// Where a lettering sits: its balloon's outline, and its panel's bounds on
 /// the page.
 #[derive(Clone, Default)]
@@ -288,6 +303,35 @@ impl<'a> Page<'a> {
         (centre, noise)
     }
 
+    /// Two tips of the same ink occupy the same tail in each channel.
+    /// Trimming both tails can discard the only sample of the opposite
+    /// extreme of the paper and shift its estimated shade by a level.
+    fn tip_grain(&self, ring: &[(u32, u32)]) -> ([u8; 3], [u8; 3], u8) {
+        let mut values = Vec::with_capacity(ring.len());
+        let mut lower = [0; 3];
+        let mut upper = [0; 3];
+        let mut noise = STROKE;
+        for i in 0..3 {
+            values.clear();
+            values.extend(ring.iter().map(|&p| self.image[p][i]));
+            let (low, &mut lo, _) = values.select_nth_unstable(2);
+            let min = low[0].min(low[1]);
+            let (_, &mut hi, high) = values.select_nth_unstable(ring.len() - 3);
+            let max = high[0].max(high[1]);
+
+            // Drop either the two brightest or the two darkest samples.
+            // Keep both estimates when they explain the grain equally well.
+            let light = (hi - min).div_ceil(2);
+            let dark = (max - lo).div_ceil(2);
+            noise = noise.max(light.min(dark));
+            let a = min.midpoint(hi);
+            let b = lo + dark;
+            lower[i] = if dark < light { b } else { a };
+            upper[i] = if light < dark { a } else { b };
+        }
+        (lower, upper, noise)
+    }
+
     /// Grain can break up a faint stroke, and the outline can cut it down
     /// to just one pixel on either side of the mask.
     fn faint_stroke(
@@ -299,8 +343,6 @@ impl<'a> Page<'a> {
         full: &[(u32, u32)],
         paper: [u8; 3],
     ) -> bool {
-        let distance =
-            |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
         // Measure exterior ink against its own paper. Leave a pixel
         // next to the balloon for the outline.
         let clipped = ring.len() != full.len();
@@ -312,7 +354,9 @@ impl<'a> Page<'a> {
             }));
         }
         let (background, grain) = if exterior.len() >= RING_PIXELS {
-            self.grain(&exterior, exterior.len() / 16)
+            // A one-pixel diagonal can occupy eight of the 96 exterior
+            // samples around a small mask, four on each side.
+            self.grain(&exterior, exterior.len().div_ceil(12))
         } else {
             (paper, STROKE)
         };
@@ -328,14 +372,19 @@ impl<'a> Page<'a> {
             && full
                 .iter()
                 .all(|&p| distance(self.image[p].0, paper) <= PLAIN);
-        let (centre, noise) = if !clipped || shared {
-            self.grain(full, full.len() / 16)
-        } else if separate {
-            self.grain(ring, 2)
+        let (centre, upper, noise) = if separate {
+            self.tip_grain(ring)
         } else {
-            exterior.extend_from_slice(ring);
-            self.grain(&exterior, exterior.len() / 16)
+            let points = if !clipped || shared {
+                full
+            } else {
+                exterior.extend_from_slice(ring);
+                &exterior
+            };
+            let (centre, noise) = self.grain(points, points.len() / 16);
+            (centre, centre, noise)
         };
+        let retry = upper != centre && distance(upper, paper) <= STROKE;
         let shift = distance(centre, paper);
         let (paper, noise) = if shift <= STROKE && shift < noise {
             (centre, noise)
@@ -355,10 +404,39 @@ impl<'a> Page<'a> {
         if (!noisy && !clipped) || noise >= DETAIL {
             return false;
         }
+        let samples = StrokeSamples {
+            ring,
+            points: if shared && noisy { full } else { ring },
+            exterior: &exterior[..outside],
+            background,
+            grain,
+            separate,
+        };
+        if self.trace_stroke(rect, mask, reach, &samples, paper, noise) {
+            return true;
+        }
+        // A second shade can rescue two tips hidden in grain, but only
+        // when the gap is opaque and both exterior continuations agree.
+        retry
+            && noisy
+            && masked(rect, mask).all(|p| distance(self.image[p].0, upper) > PLAIN)
+            && self.trace_stroke(rect, mask, reach, &samples, upper, noise)
+    }
+
+    fn trace_stroke(
+        &self,
+        rect: Rect,
+        mask: &GrayImage,
+        reach: &Reach,
+        samples: &StrokeSamples<'_>,
+        paper: [u8; 3],
+        noise: u8,
+    ) -> bool {
+        let noisy = noise > STROKE;
         // With only the narrow inner strip to estimate the background,
         // a single noisy channel is insufficient evidence.
         let outlier = |color: [u8; 3]| {
-            if separate {
+            if samples.separate {
                 (0..3)
                     .filter(|&i| color[i].abs_diff(paper[i]) > noise)
                     .count()
@@ -376,8 +454,8 @@ impl<'a> Page<'a> {
         let mut ink = paper;
         let mut visible = false;
         let mut exposed = 0;
-        let samples = if shared && noisy { full } else { ring };
         for (x, y) in samples
+            .points
             .iter()
             .copied()
             .chain(noisy.then(|| masked(rect, mask)).into_iter().flatten())
@@ -424,7 +502,7 @@ impl<'a> Page<'a> {
             .max_by_key(|&p| (p - u).length() as u32)
             .unwrap_or(u);
         let mut tips = Vec::new();
-        for &(x, y) in ring {
+        for &(x, y) in samples.ring {
             let color = self.image[(x, y)].0;
             let strong = outlier(color);
             if !matches(color) {
@@ -512,7 +590,9 @@ impl<'a> Page<'a> {
                     return true;
                 }
                 // Off-axis grains provide a check on the trimmed range.
-                let grain = exterior[..outside].iter().fold(grain, |radius, &(x, y)| {
+                let background = samples.background;
+                let grain = samples.grain;
+                let grain = samples.exterior.iter().fold(grain, |radius, &(x, y)| {
                     let p = Vec2::new(f64::from(x), f64::from(y));
                     let delta = distance(self.image[(x, y)].0, background);
                     if delta <= grain.saturating_mul(2)
@@ -1315,6 +1395,79 @@ mod tests {
             covered[(x, 22)] = Luma([255]);
         }
         check(&image, &covered, false);
+    }
+
+    #[test]
+    fn faint_tips_on_a_narrow_strip_of_grain_can_be_light_or_dark() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(19.0, 19.0, 31.0, 27.0).to_path(0.1)),
+            panel: None,
+        };
+        // Removing two samples from both tails biases the estimate when
+        // only one or two pixels reach the bright end of the grain.
+        // Invert the paper and ink to exercise both rounding directions.
+        for invert in [false, true] {
+            let shade = |v: u8| [if invert { 255 - v } else { v }; 3];
+            for peak in [196, 197] {
+                let (mut image, covered, rect, mask) = page(|x, y| {
+                    let inside = (19..31).contains(&x) && (19..27).contains(&y);
+                    shade(if inside {
+                        191 + ((x + y) % 5) as u8
+                    } else {
+                        154
+                    })
+                });
+                for p in masked(rect, &mask) {
+                    image[p] = Rgb([0; 3]);
+                }
+                image[(23, 19)] = Rgb(shade(peak));
+                image[(25, 26)] = Rgb(shade(197));
+                image[(19, 22)] = Rgb(shade(190));
+                image[(30, 22)] = Rgb(shade(190));
+                let mut dots = image.clone();
+                let result = Page::new(&mut dots, &covered).fill(rect, &mask, &place);
+                assert!(matches!(result, Verdict::Filled(Fill::Color)));
+
+                for x in (13..19).chain(31..37) {
+                    image[(x, 22)] = Rgb(shade(142));
+                }
+                let before = image.clone();
+                let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+                assert!(
+                    matches!(result, Verdict::Model(left) if left == mask),
+                    "{invert} {peak}"
+                );
+                assert_eq!(image, before);
+            }
+        }
+    }
+
+    #[test]
+    fn a_diagonal_does_not_set_the_grain_of_the_outer_paper() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(19.0, 19.0, 31.0, 27.0).to_path(0.1)),
+            panel: None,
+        };
+        // A one-pixel diagonal occupies eight samples of the thin outer
+        // strip. Including them in the background would hide the change
+        // in paper shade at the contour.
+        let (mut image, covered, rect, mask) = page(|x, y| {
+            let inside = (19..31).contains(&x) && (19..27).contains(&y);
+            let ink = (4.0 * (f64::from(x) - 24.5) - 5.0 * (f64::from(y) - 22.5)).abs() <= 3.2;
+            let grain = ((x + 2 * y) % 7) as u8;
+            [match (inside, ink) {
+                (_, true) => 190,
+                (true, false) => 191 + grain,
+                (false, false) => 199 + grain,
+            }; 3]
+        });
+        for p in masked(rect, &mask) {
+            image[p] = Rgb([0; 3]);
+        }
+        let before = image.clone();
+        let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+        assert!(matches!(result, Verdict::Model(left) if left == mask));
+        assert_eq!(image, before);
     }
 
     #[test]
