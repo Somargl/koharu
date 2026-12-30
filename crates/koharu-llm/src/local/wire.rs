@@ -319,15 +319,49 @@ mod tests {
 
     use super::*;
     use crate::local::{
-        markup::{FUNCTION_TAGS, MUSE},
+        markup::{FUNCTION_TAGS, MUSE, PLAIN},
         scripted::scripted,
+        spec,
     };
+
+    #[test]
+    fn only_free_form_ocr_gets_the_utf8_grammar() -> anyhow::Result<()> {
+        use llguidance::{Matcher, ParserFactory, toktrie::ApproximateTokEnv};
+
+        let wire = |kind| Gguf {
+            id: "test".to_owned(),
+            template: Arc::new(Template::from_source("{{ messages[0].content }}")),
+            marker: "<image>".to_owned(),
+            vision: true,
+            defaults: Map::new(),
+            markup: &PLAIN,
+            facts: ModelFacts::new(spec("test", None, kind)),
+        };
+        let request = || CompletionRequest::new("OCR:");
+        assert!(wire(None).encode(request(), Mode::Unary)?.grammar.is_none());
+
+        let ocr = wire(Some(crate::OCR));
+        let tokens = ApproximateTokEnv::single_byte_env();
+        let factory = ParserFactory::new_simple(&tokens)?;
+        let schema = schemars::Schema::try_from(json!({"type": "object"}))?;
+        for (request, allows_text) in [(request(), true), (request().output_schema(schema), false)]
+        {
+            let rule = ocr
+                .encode(request, Mode::Unary)?
+                .grammar
+                .expect("an OCR grammar");
+            let mut matcher = Matcher::new(Ok(factory.create_parser(rule)?));
+            let mask = matcher.compute_mask_or_eos()?;
+            assert!(mask.is_allowed(u32::from(b'{')));
+            assert_eq!(mask.is_allowed(u32::from(b'x')), allows_text);
+        }
+        Ok(())
+    }
 
     #[test]
     fn ocr_grammar_keeps_split_characters_and_rejects_invalid_utf8() -> anyhow::Result<()> {
         use llguidance::{Matcher, ParserFactory, toktrie::ApproximateTokEnv};
 
-        assert!(grammar(None, None).is_none());
         let tokens = ApproximateTokEnv::single_byte_env();
         let factory = ParserFactory::new_simple(&tokens)?;
         let rule = grammar(None, Some(crate::OCR)).expect("an OCR grammar");
