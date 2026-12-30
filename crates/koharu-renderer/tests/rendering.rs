@@ -664,6 +664,36 @@ fn a_panel_draws_its_children_past_its_outline() {
 }
 
 #[test]
+fn typed_cyrillic_redraws_in_the_new_face_after_a_kernel_change() {
+    // The slant distinguishes the faces even on a machine without this family.
+    let face = json!({"family": "Times New Roman", "italic": true});
+    let (_dir, mut session, page, change) = page(
+        400,
+        200,
+        vec![
+            json!({"op": "update_meta", "patch": {"styles": {"fangsong": {"Cyrl": face}}}}),
+            json!({"op": "add_layer", "id": "$text", "page": "$page", "index": 0, "layer": {
+                "kind": "text", "content": "дева", "frame": "point",
+            }}),
+        ],
+    );
+    let renderer = renderer();
+    let runs = |session: &Session| {
+        let frame = renderer.render(session, page).expect("a frame");
+        text(&frame, &change, "text").runs.clone()
+    };
+    let before = runs(&session);
+    let id = layer(&change, "text");
+    let restyle =
+        |style: Value| json!({"op": "update_layer", "layer": id, "patch": {"style": style}});
+    apply(&mut session, vec![restyle(json!({"kernel": "fangsong"}))]);
+    let selected = runs(&session);
+    assert_ne!(selected, before);
+    apply(&mut session, vec![restyle(json!({"chars": face}))]);
+    assert_eq!(selected, runs(&session));
+}
+
+#[test]
 fn a_kernel_style_sets_what_a_text_leaves_out_and_redefining_it_changes_its_texts() {
     let renderer = renderer();
     let added = |style: Value| {
