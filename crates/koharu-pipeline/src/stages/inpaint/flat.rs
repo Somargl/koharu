@@ -240,126 +240,209 @@ impl<'a> Page<'a> {
         let reads = |&(x, y): &(u32, u32)| reach.reads(x, y);
         let holds = |&(x, y): &(u32, u32)| reach.holds(i64::from(x), i64::from(y));
         let balloon = reach.balloon.is_some();
+        let mut clipped = None;
         if balloon && !ring.iter().all(reads) && self.plain(&ring, PLAIN).is_some() {
             if !ring.iter().all(holds) {
                 // Look for a stroke continuing outside, but choose the fill
-                // colour from inside alone. Even a stroke too short for
-                // the fragment check can reach the outline on both sides.
+                // colour from inside alone.
                 if matches!(self.classify(rect, &ring, RING as usize), Paper::Art) {
                     return Paper::Art;
                 }
-                ring.retain(holds);
-                let paper = self.classify(rect, &ring, 2);
-                if let Paper::Color(color) = paper
-                    && self.clipped_stroke(rect, mask, reach, &ring, color)
-                {
-                    return Paper::Art;
-                }
-                return paper;
+                clipped = Some(ring.iter().copied().filter(holds).collect::<Pixels>());
             }
         } else {
             ring.retain(reads);
         }
-        self.classify(rect, &ring, if balloon { RING as usize } else { 0 })
+        let run = if !balloon {
+            0
+        } else if clipped.is_some() {
+            2
+        } else {
+            RING as usize
+        };
+        let area = clipped.as_deref().unwrap_or(&ring);
+        let paper = self.classify(rect, area, run);
+        if let Paper::Color(color) = paper
+            && balloon
+            && self.faint_stroke(rect, mask, reach, area, &ring, color)
+        {
+            return Paper::Art;
+        }
+        paper
     }
 
-    /// A stroke can be cut down to one pixel at either end by the outline.
-    /// Only consider two compact marks of the same colour on quiet paper.
-    fn clipped_stroke(
+    /// Grain can break up a faint stroke, and the outline can cut it down
+    /// to just one pixel on either side of the mask.
+    fn faint_stroke(
         &self,
         rect: Rect,
         mask: &GrayImage,
         reach: &Reach,
         ring: &[(u32, u32)],
+        full: &[(u32, u32)],
         paper: [u8; 3],
     ) -> bool {
         let distance =
             |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
-        // Use the strongest mark as the ink sample. As for longer strokes,
-        // at least two channels must stand out from the paper.
-        let Some(ink) = ring
-            .iter()
-            .map(|&p| self.image[p].0)
-            .max_by_key(|&c| distance(c, paper))
-        else {
-            return false;
+        // Estimate the range of the grain before clipping. Trim the tails
+        // so a narrow stroke doesn't set its own detection threshold.
+        let trim = full.len() / 16;
+        let mut values = Vec::with_capacity(full.len());
+        let mut noise = STROKE;
+        let centre = std::array::from_fn(|i| {
+            values.clear();
+            values.extend(full.iter().map(|&p| self.image[p][i]));
+            let lo = *values.select_nth_unstable(trim).1;
+            let hi = *values.select_nth_unstable(full.len() - 1 - trim).1;
+            let mid = lo.midpoint(hi);
+            noise = noise.max(hi - mid);
+            mid
+        });
+        // Paper of a different shade outside the balloon isn't a reference.
+        let shift = distance(centre, paper);
+        let paper = if shift <= STROKE && shift < noise {
+            centre
+        } else {
+            noise = STROKE;
+            paper
         };
-        if (0..3)
-            .filter(|&i| ink[i].abs_diff(paper[i]) > STROKE)
-            .count()
-            < 2
-        {
+        let noisy = noise > STROKE;
+        if (!noisy && ring.len() == full.len()) || noise >= DETAIL {
             return false;
-        }
-        // A few marks can shift the median on a very narrow strip.
-        // Centre the background band on the range away from the stroke.
-        let mut lo = paper;
-        let mut hi = paper;
-        for &p in ring {
-            let c = self.image[p].0;
-            if distance(c, paper) < distance(c, ink) {
-                for i in 0..3 {
-                    lo[i] = lo[i].min(c[i]);
-                    hi[i] = hi[i].max(c[i]);
-                }
-            }
-        }
-        // Equally strong deviations on the paper side leave no distinct ink.
-        if distance(lo, paper).max(distance(hi, paper)) >= distance(ink, paper) {
-            return false;
-        }
-        let paper = std::array::from_fn(|i| lo[i].midpoint(hi[i]));
-        let mut tips = Vec::new();
-        for &(x, y) in ring {
-            let pixel = self.image[(x, y)].0;
-            if distance(pixel, paper) <= STROKE {
-                continue;
-            }
-            // At most a ring's width of ink at either end.
-            if distance(pixel, ink) > STROKE || tips.len() == 2 * RING as usize {
-                return false;
-            }
-            tips.push(Vec2::new(f64::from(x), f64::from(y)));
         }
 
-        // The next step out must leave the balloon on both sides. A step
-        // in must enter this mask, with no exposed paper across the gap.
-        let covered = |p: Vec2| {
-            let (x, y) = (p.x as u32, p.y as u32);
-            if !inside(rect, x, y) || mask[(x - rect.x as u32, y - rect.y as u32)][0] == 0 {
+        let masked_at =
+            |x, y| inside(rect, x, y) && mask[(x - rect.x as u32, y - rect.y as u32)][0] != 0;
+        // On noisy paper a grown mask may show the stroke more clearly
+        // than either tip. Ignore opaque lettering and require evidence
+        // away from antialiased glyph edges.
+        let mut marks = Vec::new();
+        let mut ink = paper;
+        let mut visible = false;
+        let samples = if noisy { full } else { ring };
+        for (x, y) in samples
+            .iter()
+            .copied()
+            .chain(noisy.then(|| masked(rect, mask)).into_iter().flatten())
+        {
+            let color = self.image[(x, y)].0;
+            let contrast = distance(color, paper);
+            if contrast <= noise || contrast > PLAIN {
+                continue;
+            }
+            if marks.len() >= rect.width as usize + rect.height as usize + 4 * RING as usize {
                 return false;
             }
-            // A grown mask may still show plain paper just inside the
-            // gap. Accept a matching stroke or lettering obscuring it.
-            let pixel = self.image[(x, y)].0;
-            distance(pixel, paper) > PLAIN || distance(pixel, ink) <= STROKE
+            visible |= masked_at(x, y)
+                && [(0, 1), (0, -1), (-1, 0), (1, 0)]
+                    .into_iter()
+                    .all(|(dx, dy)| {
+                        let p = (x.saturating_add_signed(dx), y.saturating_add_signed(dy));
+                        !masked_at(p.0, p.1) || distance(self.image[p].0, paper) <= PLAIN
+                    });
+            marks.push(Vec2::new(f64::from(x), f64::from(y)));
+            if contrast > distance(ink, paper) {
+                ink = color;
+            }
+        }
+        if marks.len() < 2 || (0..3).filter(|&i| ink[i] != paper[i]).count() < 2 {
+            return false;
+        }
+        // Two samples of the same ink may carry opposite grain offsets,
+        // but they must agree on which channels are lighter or darker.
+        let matches = |color: [u8; 3]| {
+            distance(color, ink) <= 2 * noise
+                && (0..3).all(|i| color[i].cmp(&paper[i]) == ink[i].cmp(&paper[i]))
         };
-        for (i, &a) in tips.iter().enumerate() {
-            for &b in &tips[..i] {
+        // A line through a tip must pass close to both marks. Their
+        // cross product about the tip is at most the sum of their
+        // distances to it times the allowed perpendicular error.
+        let tolerance = if noisy { 1.5 } else { 1.0 };
+        let u = marks[0];
+        let v = marks
+            .iter()
+            .copied()
+            .max_by_key(|&p| (p - u).length() as u32)
+            .unwrap_or(u);
+        let mut tips = Vec::new();
+        for &(x, y) in ring {
+            let color = self.image[(x, y)].0;
+            let strong = distance(color, paper) > noise;
+            if !matches(color) {
+                if strong {
+                    return false;
+                }
+                continue;
+            }
+            // Only pixels touching this mask can start a crossing.
+            if (strong || visible)
+                && (y.saturating_sub(1)..=y + 1)
+                    .any(|j| (x.saturating_sub(1)..=x + 1).any(|i| masked_at(i, j)))
+            {
+                let p = Vec2::new(f64::from(x), f64::from(y));
+                if (u - p).cross(v - p).abs() > tolerance * ((u - p).length() + (v - p).length()) {
+                    continue;
+                }
+                // Bound the pair search on large, textured regions.
+                if tips.len() == 64 {
+                    return false;
+                }
+                tips.push((p, strong));
+            }
+        }
+
+        #[derive(Eq, PartialEq, Ord, PartialOrd)]
+        enum Trace {
+            Hidden,
+            Grain,
+            Ink,
+        }
+        let covered = |p: Vec2| {
+            let (x, y) = (p.x as u32, p.y as u32);
+            if !masked_at(x, y) {
+                return None;
+            }
+            let color = self.image[(x, y)].0;
+            let contrast = distance(color, paper);
+            if contrast > PLAIN {
+                Some(Trace::Hidden)
+            } else if !matches(color) {
+                None
+            } else if contrast > noise {
+                Some(Trace::Ink)
+            } else {
+                Some(Trace::Grain)
+            }
+        };
+        for (i, &(a, strong_a)) in tips.iter().enumerate() {
+            for &(b, strong_b) in &tips[..i] {
                 let axis = b - a;
                 let steps = axis.x.abs().max(axis.y.abs()) as u32;
-                // Allow a pixel for rounding the ends of an oblique stroke.
-                let length = axis.length();
-                if steps < RING
-                    || tips.iter().any(|&p| {
-                        (p - a).cross(axis).abs() > length
-                            || (p - a).length().min((p - b).length()) >= f64::from(RING)
-                    })
-                {
+                // Allow for rounding at the tips and along the stroke.
+                let limit = axis.length() * tolerance;
+                if steps < RING || marks.iter().any(|&p| (p - a).cross(axis).abs() > limit) {
                     continue;
                 }
                 let dx = (axis.x as i64).signum();
                 let dy = (axis.y as i64).signum();
-                if reach.holds(a.x as i64 - dx, a.y as i64 - dy)
-                    || reach.holds(b.x as i64 + dx, b.y as i64 + dy)
-                {
+                let clipped = !reach.holds(a.x as i64 - dx, a.y as i64 - dy)
+                    && !reach.holds(b.x as i64 + dx, b.y as i64 + dy);
+                if !noisy && !clipped {
                     continue;
                 }
-                // Check every row or column along the longer axis.
-                if (1..steps).all(|j| {
-                    let p = a + axis * f64::from(j) / f64::from(steps);
-                    covered(p.floor()) || covered(p.ceil())
-                }) {
+                // Follow the whole path. Two dots across visible paper
+                // aren't a stroke. If lettering hides the entire gap, both
+                // tips must stand out at the outline on their own.
+                let trace = (1..steps).try_fold(Trace::Hidden, |seen, j| {
+                    // Vec2 division multiplies by the reciprocal, which can
+                    // move ceil to the next row on the integer axis.
+                    let d = axis * f64::from(j);
+                    let p = a + Vec2::new(d.x / f64::from(steps), d.y / f64::from(steps));
+                    Some(seen.max(covered(p.floor()).max(covered(p.ceil()))?))
+                });
+                if trace == Some(Trace::Ink)
+                    || (trace == Some(Trace::Hidden) && clipped && strong_a && strong_b)
+                {
                     return true;
                 }
             }
@@ -970,6 +1053,62 @@ mod tests {
                 assert_eq!(image.get_pixel(25, 23).0, [194; 3]);
             }
         }
+    }
+
+    #[test]
+    fn faint_ink_and_matching_specks_on_grainy_paper() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(19.0, 19.0, 31.0, 27.0).to_path(0.1)),
+            panel: None,
+        };
+        // Four levels of contrast against paper with ±3 levels of grain.
+        let (mut image, covered, rect, mask) =
+            page(|x, y| [191 + ((17 * x + 13 * y + x * y) % 7) as u8; 3]);
+        let check = |mut image: RgbImage, stroke| {
+            let before = image.clone();
+            let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+            if stroke {
+                assert!(matches!(result, Verdict::Model(left) if left == mask));
+                assert_eq!(image, before);
+            } else {
+                assert!(matches!(result, Verdict::Filled(Fill::Color)));
+            }
+        };
+        image[(25, 22)] = Rgb([0; 3]);
+        image[(19, 22)] = Rgb([190; 3]);
+        image[(30, 22)] = Rgb([190; 3]);
+        check(image.clone(), false);
+
+        let mut opaque = image.clone();
+        for p in masked(rect, &mask) {
+            opaque[p] = Rgb([0; 3]);
+        }
+        check(opaque.clone(), true);
+
+        // An isolated speck and the antialiased edge of a glyph
+        // don't establish a stroke with its other end lost in grain.
+        opaque[(30, 22)] = Rgb([193; 3]);
+        opaque[(20, 22)] = Rgb([190; 3]);
+        check(opaque, false);
+
+        // The outside paper can also be the same shade as the ink.
+        let (mut darker, ..) = page(|x, y| {
+            let inside = (19..31).contains(&x) && (19..27).contains(&y);
+            [if inside && y != 22 { 194 } else { 190 }; 3]
+        });
+        darker[(25, 22)] = Rgb([0; 3]);
+        check(darker, true);
+
+        // Both tips now fall within the grain. A visible continuation
+        // under the grown mask distinguishes the stroke from noise.
+        image[(19, 22)] = Rgb([192; 3]);
+        image[(30, 22)] = Rgb([193; 3]);
+        for x in 20..30 {
+            if x != 25 {
+                image[(x, 22)] = Rgb(image[(x, 22)].0.map(|v| v - 4));
+            }
+        }
+        check(image, true);
     }
 
     #[test]
