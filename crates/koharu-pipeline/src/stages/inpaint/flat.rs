@@ -14,7 +14,7 @@
 //! a glyph can lie against art. What its paper doesn't reach goes to the model
 //! alone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use image::{GrayImage, Luma, Rgb, RgbImage, imageops};
 use imageproc::{
@@ -37,6 +37,10 @@ const RING_PIXELS: usize = 16;
 /// The most any pixel of the whole ring may stray from its median, in any
 /// channel, for the lettering to have one colour all round.
 const PLAIN: u8 = 16;
+/// In a flattened scan even translucent balloons have opaque pixels. The
+/// artwork showing through in #2198 differs from the paper by as little
+/// as half the plain-colour tolerance.
+const DETAIL: u8 = PLAIN / 2;
 /// The share of a lettering's mask that must lie inside its balloon.
 const INSIDE: f64 = 0.9;
 /// The most the ring may stray from its fit, on average, in any channel, to
@@ -142,7 +146,12 @@ impl<'a> Page<'a> {
     /// the tiers can rebuild what's around it.
     pub(super) fn fill(&mut self, rect: Rect, mask: &GrayImage, place: &Place) -> Verdict {
         let ring = self.around(rect, mask, RING);
-        if let Some(color) = self.plain(&ring) {
+        let tolerance = if place.balloon.is_some() {
+            DETAIL
+        } else {
+            PLAIN
+        };
+        if let Some(color) = self.plain(&ring, tolerance) {
             self.paint(masked(rect, mask), color);
             return Verdict::Filled(Fill::Color);
         }
@@ -201,7 +210,7 @@ impl<'a> Page<'a> {
     }
 
     /// The one colour all of `ring` is, if it is.
-    fn plain(&self, ring: &[(u32, u32)]) -> Option<[u8; 3]> {
+    fn plain(&self, ring: &[(u32, u32)], tolerance: u8) -> Option<[u8; 3]> {
         if ring.len() < RING_PIXELS {
             return None;
         }
@@ -209,7 +218,7 @@ impl<'a> Page<'a> {
         let median = median(&colors);
         colors
             .iter()
-            .all(|color| (0..3).all(|at| color[at].abs_diff(median[at]) <= PLAIN))
+            .all(|color| (0..3).all(|at| color[at].abs_diff(median[at]) <= tolerance))
             .then_some(median)
     }
 
@@ -231,10 +240,17 @@ impl<'a> Page<'a> {
         let colors = self.colors(&ring);
         let median = median(&colors);
         let flat = Stray::of(&ring, &colors, |_, _| median.map(f64::from));
-        if flat.mean < FLAT && flat.most <= LINE_CONTRAST {
+        let plain = flat.mean < FLAT && flat.most <= LINE_CONTRAST;
+        if plain && (reach.balloon.is_none() || flat.most <= f64::from(DETAIL)) {
             return Paper::Color(median);
         }
         let plane = Plane::fit(&ring, &colors);
+        if reach.balloon.is_some() && plane.detailed(&ring, &colors) {
+            return Paper::Art;
+        }
+        if plain {
+            return Paper::Color(median);
+        }
         let smooth = Stray::of(&ring, &colors, |x, y| plane.at(x, y));
         if smooth.mean < FLAT && smooth.most <= LINE_CONTRAST {
             return Paper::Smooth;
@@ -403,6 +419,41 @@ struct Plane {
 }
 
 impl Plane {
+    /// Look for sustained deviations from a gradient inside the balloon.
+    /// Five adjacent ring pixels must stray to the same side in the same
+    /// channel. Require that on at least 5% of the ring to discount specks
+    /// and grain. The ring is in scan order, with masked pixels and the
+    /// outline left out.
+    fn detailed(&self, ring: &[(u32, u32)], colors: &[[u8; 3]]) -> bool {
+        let mut marks = HashMap::new();
+        let mut detail = 0;
+        for (&(x, y), color) in ring.iter().zip(colors) {
+            let fit = self.at(x, y);
+            // Two bits per channel, one for lighter and one for darker.
+            let mut mark = 0u8;
+            for i in 0..3 {
+                let residual = f64::from(color[i]) - fit[i];
+                if residual.abs() > f64::from(DETAIL) {
+                    mark |= 1 << (2 * i + usize::from(residual > 0.0));
+                }
+            }
+            if mark == 0 {
+                continue;
+            }
+            let at = |x, y| marks.get(&(x, y)).copied().unwrap_or(0);
+            if (x >= 4 && (1..=4).fold(mark, |bits, i| bits & at(x - i, y)) != 0)
+                || (y >= 4 && (1..=4).fold(mark, |bits, i| bits & at(x, y - i)) != 0)
+            {
+                detail += 1;
+                if detail >= ring.len().div_ceil(20).max(3) {
+                    return true;
+                }
+            }
+            marks.insert((x, y), mark);
+        }
+        false
+    }
+
     fn fit(ring: &[(u32, u32)], colors: &[[u8; 3]]) -> Self {
         let count = ring.len() as f64;
         let centre = ring.iter().fold((0.0, 0.0), |(sx, sy), &(x, y)| {
@@ -494,6 +545,52 @@ mod tests {
         assert!(matches!(filled, Verdict::Filled(_)));
         let [value, ..] = image.get_pixel(25, 23).0;
         assert!(value.abs_diff((60 + 3 * 25) as u8) <= 4, "{value}");
+    }
+
+    #[test]
+    fn faint_art_showing_through_a_balloon_keeps_the_mask_for_the_model() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(5.0, 5.0, 55.0, 45.0).to_path(0.1)),
+            panel: None,
+        };
+        // Two faint lines on grey paper. The first passes the whole ring's
+        // tolerance, the second the mean and peak tests inside the balloon.
+        for contrast in [12, 24] {
+            let (mut image, covered, rect, mask) = page(|x, y| {
+                let line = if contrast == 12 {
+                    matches!(y, 17 | 28)
+                } else {
+                    matches!(x, 17 | 32)
+                };
+                let shade = if line { contrast } else { 0 };
+                [193 - shade, 194 - shade, 195 - shade]
+            });
+            image.put_pixel(25, 23, Rgb([0; 3]));
+            let before = image.clone();
+            let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+            assert!(matches!(result, Verdict::Model(left) if left == mask));
+            assert_eq!(image, before);
+        }
+    }
+
+    #[test]
+    fn balloon_paper_tolerates_grain_and_a_linear_gradient() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(5.0, 5.0, 55.0, 45.0).to_path(0.1)),
+            panel: None,
+        };
+        let (mut image, covered, rect, mask) = page(|x, y| {
+            [match (x / 3 + y / 3) % 3 {
+                0 => 182,
+                1 => 206,
+                _ => 194,
+            }; 3]
+        });
+        let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+        assert!(matches!(result, Verdict::Filled(Fill::Color)));
+        let (mut image, covered, rect, mask) = page(|x, _| [(60 + 3 * x) as u8; 3]);
+        let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+        assert!(matches!(result, Verdict::Filled(Fill::Smooth)));
     }
 
     /// A white balloon shaded at its right, its line from x 97 to 100: a
