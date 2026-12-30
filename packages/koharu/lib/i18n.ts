@@ -16,6 +16,7 @@ import '@formatjs/intl-displaynames/locale-data/tr.js'
 import '@formatjs/intl-displaynames/locale-data/vi.js'
 import '@formatjs/intl-displaynames/locale-data/zh.js'
 import '@formatjs/intl-displaynames/locale-data/zh-Hant.js'
+import type { DisplayNames } from '@formatjs/intl-displaynames'
 import i18n, { type Resource } from 'i18next'
 import LanguageDetector from 'i18next-browser-languagedetector'
 import { initReactI18next } from 'react-i18next'
@@ -70,6 +71,10 @@ export const cldrLocales: Partial<Record<string, string>> = { wuu: 'zh', 'zh-TW'
 export function displayNames(display: string) {
   return new Intl.DisplayNames([cldrLocales[display] ?? display], { type: 'language' })
 }
+
+/** CLDR's ISO 15924 codes, from the full English table loaded by the polyfill above. */
+const { localeData }: Partial<typeof DisplayNames> = Intl.DisplayNames
+export const scriptCodes = Object.keys(localeData?.en?.types.script.long ?? {})
 
 /** Script names in the interface language `display`, from CLDR. The Han scripts go by Chinese's
  * name in them, as Simplified Chinese, since CLDR's script names call them only Simplified and

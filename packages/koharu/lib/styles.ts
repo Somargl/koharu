@@ -1,4 +1,5 @@
 import { plainText } from '@/lib/document'
+import { scriptCodes } from '@/lib/i18n'
 import { TARGET_LANGUAGES } from '@/lib/translation'
 import type { Face, FontFace, FontFamily, Kernel, Text } from '@koharu/ipc/protocol'
 
@@ -45,11 +46,15 @@ export const SCRIPTS: string[] = [
   ...new Set(['Latn', ...TARGET_LANGUAGES.map((language) => scriptOf(language))]),
 ]
 
-/** Greek also has default styles. The four CJK columns combine or specialize Unicode scripts
- * and are chosen separately above. */
-const writtenScripts = [...SCRIPTS, 'Grek']
-  .filter((script) => !['Jpan', 'Kore', 'Hans', 'Hant'].includes(script))
-  .map((script) => ({ script, pattern: new RegExp(`\\p{Script=${script}}`, 'u') }))
+/** A project can style scripts outside the translation menu. Check the common ones first. */
+const writtenScripts = [...new Set([...SCRIPTS, ...scriptCodes])].flatMap((script) => {
+  try {
+    return [{ script, pattern: new RegExp(`\\p{Script=${script}}`, 'u') }]
+  } catch {
+    // Some CLDR codes, such as Jpan, combine scripts or have no Unicode Script property.
+    return []
+  }
+})
 
 /** `face`'s values, with `base`'s where it has none. */
 function or(face: Face | undefined, base: Face | undefined): Face {

@@ -16,6 +16,9 @@ describe('manually typed lettering', () => {
 
   it.each([
     ['und', 'Привіт!', 'Cyrl'],
+    ['und', 'Ελλάδα', 'Grek'],
+    ['und', '… ქართული', 'Geor'],
+    ['und', 'Բարեւ дева', 'Armn'],
     ['und', '123…', 'Latn'],
     ['und', 'Hello дева', 'Latn'],
     ['und', 'А 漢字', 'Hans'],
