@@ -7,7 +7,10 @@ use std::sync::{Arc, LazyLock, Once};
 use anyhow::{Result, bail};
 use icu_locale::LocaleExpander;
 use icu_locale_core::subtags::script;
-use icu_properties::{CodePointMapData, props::Script as Unicode};
+use icu_properties::{
+    CodePointMapData,
+    props::{NamedEnumeratedProperty, Script as Unicode},
+};
 use koharu_scene::{
     Block, CharStyle, Content as SceneContent, Kernel, LanguageIdentifier, Layer, LayerId, PageId,
     Project, Script, Session, Text,
@@ -27,20 +30,27 @@ mod retained;
 /// The process's renderer.
 static RENDERER: LazyLock<Renderer> = LazyLock::new(Renderer::new);
 
-/// The ISO 15924 script of `text`'s language, as `LocaleExpander` maximises
-/// it; for an undetermined one, the language its kana or Hangul imply, or
-/// Chinese for Han alone, as the font fallback reads it, else Latin.
+/// The style column, as in the type bar's `scriptOf`. For text with no
+/// language, keep the CJK conventions, then use the first character with
+/// a script of its own.
 fn text_script(text: &Text) -> Option<Script> {
     let mut language = text.language.clone();
     if language == LanguageIdentifier::UNKNOWN {
         let content = text.content.text();
-        let scripts = CodePointMapData::<Unicode>::new();
-        let implied = crate::script::implied_language(&content).or_else(|| {
-            let han = content.chars().any(|c| scripts.get(c) == Unicode::Han);
-            han.then_some("zh")
-        });
-        if let Some(implied) = implied {
+        if let Some(implied) = crate::script::implied_language(&content) {
             language = implied.parse().ok()?;
+        } else {
+            let scripts = CodePointMapData::<Unicode>::new();
+            let mut first = None;
+            for character in content.chars() {
+                match scripts.get(character) {
+                    Unicode::Han => return Some(script!("Hans")),
+                    Unicode::Common | Unicode::Inherited | Unicode::Unknown => {}
+                    script if first.is_none() => first = script.short_name().parse().ok(),
+                    _ => {}
+                }
+            }
+            return first.or(Some(script!("Latn")));
         }
     }
     LocaleExpander::new_extended().maximize(&mut language);
@@ -309,5 +319,64 @@ impl Renderer {
             nodes.push(Node::new(None, true, content));
         }
         Ok(nodes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn manual_cyrillic_uses_the_selected_face_and_keeps_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let meta = serde_json::from_value(json!({"styles": {
+            "antique": {"Latn": {"family": "CCWildWords"}, "Cyrl": {"family": "Dialogue"}},
+            "fangsong": {"Latn": {"family": "Latin"}, "Cyrl": {"family": "PT Serif"}}
+        }}))?;
+        let project = Session::create(dir.path().join("typed.khr"), meta)?.project();
+        let mut text: Text = serde_json::from_value(json!({
+            "content": "… 42 дева", "style": {"kernel": "fangsong", "chars": {"weight": 700}}
+        }))?;
+        let (resolved, fallback) = lettered(&project, &text);
+        assert_eq!(resolved.style.chars.family.as_deref(), Some("PT Serif"));
+        assert_eq!(resolved.style.chars.weight, Some(700));
+        assert_eq!(resolved.language, LanguageIdentifier::UNKNOWN);
+        assert_eq!(fallback, ["Dialogue", "CCWildWords"]);
+        text.style.chars.family = Some("Override".to_owned());
+        assert_eq!(
+            lettered(&project, &text).0.style.chars.family.as_deref(),
+            Some("Override")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manual_scripts_respect_language_and_cjk_conventions() -> Result<()> {
+        for (language, content, expected) in [
+            ("und", "Привіт!", "Cyrl"),
+            ("und", "123…", "Latn"),
+            ("und", "Hello дева", "Latn"),
+            ("und", "А 漢字", "Hans"),
+            ("und", "漢字かな", "Jpan"),
+            ("und", "漢字한글", "Kore"),
+            ("en", "дева", "Latn"),
+            ("und-Latn", "дева", "Latn"),
+            ("uk", "Hello", "Cyrl"),
+            ("zh-Hant", "漢字", "Hant"),
+        ] {
+            let text = Text {
+                content: content.into(),
+                language: language.parse()?,
+                ..Text::default()
+            };
+            assert_eq!(
+                text_script(&text),
+                Some(expected.parse()?),
+                "{language} {content}"
+            );
+        }
+        Ok(())
     }
 }

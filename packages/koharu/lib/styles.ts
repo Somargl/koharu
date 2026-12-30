@@ -21,21 +21,20 @@ export const KERNELS: readonly Kernel[] = GROUPS.flat()
  * ones a new project starts with. */
 export type Faces = Partial<{ [key in Kernel]: { [key in string]: Face } }>
 
-/** The language `content`'s kana or Hangul imply, or Chinese for Han alone, else English. */
-function impliedLanguage(content: string): string {
-  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(content)) return 'ja'
-  if (/\p{Script=Hangul}/u.test(content)) return 'ko'
-  if (/\p{Script=Han}/u.test(content)) return 'zh'
-  return 'en'
-}
-
-/** The ISO 15924 script of `language`, its likely one as CLDR maximises it, as the renderer picks a
- * text's faces by; for an undetermined language, the one `content`'s kana or Hangul imply, or
- * Chinese for Han alone, else Latin. */
+/** The style column, as in the renderer's `text_script`. For a text with no language, keep the
+ * CJK conventions, then use its first character with a script of its own. */
 export function scriptOf(language: string, content = ''): string {
-  const known = language === 'und' ? impliedLanguage(content) : language
+  if (language === 'und') {
+    if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(content)) return 'Jpan'
+    if (/\p{Script=Hangul}/u.test(content)) return 'Kore'
+    if (/\p{Script=Han}/u.test(content)) return 'Hans'
+    const first = /[^\p{Script=Common}\p{Script=Inherited}\p{Script=Unknown}]/u.exec(content)?.[0]
+    return first
+      ? (writtenScripts.find(({ pattern }) => pattern.test(first))?.script ?? 'Latn')
+      : 'Latn'
+  }
   try {
-    return new Intl.Locale(known).maximize().script ?? 'Latn'
+    return new Intl.Locale(language).maximize().script ?? 'Latn'
   } catch {
     return 'Latn'
   }
@@ -45,6 +44,12 @@ export function scriptOf(language: string, content = ''): string {
 export const SCRIPTS: string[] = [
   ...new Set(['Latn', ...TARGET_LANGUAGES.map((language) => scriptOf(language))]),
 ]
+
+/** Greek also has default styles. The four CJK columns combine or specialize Unicode scripts
+ * and are chosen separately above. */
+const writtenScripts = [...SCRIPTS, 'Grek']
+  .filter((script) => !['Jpan', 'Kore', 'Hans', 'Hant'].includes(script))
+  .map((script) => ({ script, pattern: new RegExp(`\\p{Script=${script}}`, 'u') }))
 
 /** `face`'s values, with `base`'s where it has none. */
 function or(face: Face | undefined, base: Face | undefined): Face {
