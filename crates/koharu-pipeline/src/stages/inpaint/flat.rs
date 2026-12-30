@@ -858,14 +858,29 @@ struct Fragment {
 }
 
 impl Fragment {
+    /// A corner of an oblique patch can project onto the mask even
+    /// when a strip of exposed paper separates them.
+    fn touches(&self, covered: &GrayImage) -> bool {
+        self.points.iter().any(|p| {
+            let (x, y) = (p.x as u32, p.y as u32);
+            (y.saturating_sub(1)..=y + 1).any(|j| {
+                (x.saturating_sub(1)..=x + 1).any(|i| {
+                    covered
+                        .get_pixel_checked(i, j)
+                        .is_some_and(|pixel| pixel[0] != 0)
+                })
+            })
+        })
+    }
+
     /// How far this fragment extends towards the other along the line through
     /// their centres. A run of n pixel centres spans n - 1 pixels.
     /// Allow half a pixel for rounding both along the line and across it.
-    fn reach(&self, direction: Vec2, run: usize) -> Option<f64> {
+    fn reach(&self, direction: Vec2, run: usize, radius: f64) -> Option<f64> {
         let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
         for &point in &self.points {
             let delta = point - self.centre;
-            if delta.cross(direction).abs() > (f64::from(RING) + 1.0) / 2.0 {
+            if delta.cross(direction).abs() > radius {
                 return None;
             }
             let t = delta.dot(direction);
@@ -882,8 +897,19 @@ impl Fragment {
             return false;
         }
         let direction = axis / length;
-        let (Some(start), Some(end)) = (self.reach(direction, run), other.reach(-direction, run))
-        else {
+        // The two ends of a broad stroke can each fill a square of
+        // the ring. Allow a wider band only when both ends have that
+        // much support, so a few stray grains still have to line up.
+        let broad = (RING * RING) as usize;
+        let radius = if self.points.len().min(other.points.len()) >= broad {
+            f64::from(RING)
+        } else {
+            (f64::from(RING) + 1.0) / 2.0
+        };
+        let (Some(start), Some(end)) = (
+            self.reach(direction, run, radius),
+            other.reach(-direction, run, radius),
+        ) else {
             return false;
         };
         // Do not bridge exposed paper between unrelated fragments.
@@ -982,7 +1008,7 @@ impl Plane {
             group.points.push(Vec2::new(f64::from(x), f64::from(y)));
         }
         // Bound the number of pairs on noisy scans, favouring larger fragments.
-        groups.retain(|group| group.points.len() >= run);
+        groups.retain(|group| group.points.len() >= run && group.touches(covered));
         groups.sort_by_key(|group| std::cmp::Reverse(group.points.len()));
         groups.truncate(32);
         for group in &mut groups {
@@ -1141,6 +1167,73 @@ mod tests {
             );
             assert_eq!(image, before);
         }
+    }
+
+    #[test]
+    fn a_wide_faint_stroke_continues_under_the_same_mask() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(1.0, 1.0, 59.0, 49.0).to_path(0.1)),
+            panel: None,
+        };
+        let rect = Rect {
+            x: 10,
+            y: 12,
+            width: 40,
+            height: 24,
+        };
+        for gap in [false, true] {
+            let mask = GrayImage::from_fn(rect.width, rect.height, |x, _| {
+                Luma([if gap && (16..24).contains(&x) { 0 } else { 255 }])
+            });
+            let mut covered = GrayImage::new(60, 50);
+            imageops::replace(&mut covered, &mask, 10, 12);
+            // Seven pixels of a faint line emerge from each side. A strip
+            // of exposed paper in the middle must break the connection.
+            let mut image = RgbImage::from_fn(60, 50, |x, y| {
+                let line = (21..28).contains(&y) && !(10..50).contains(&x);
+                Rgb([if covered[(x, y)][0] != 0 {
+                    0
+                } else if line {
+                    188
+                } else {
+                    194
+                }; 3])
+            });
+            let before = image.clone();
+            let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+            if gap {
+                assert!(matches!(result, Verdict::Filled(Fill::Color)));
+            } else {
+                assert!(matches!(result, Verdict::Model(left) if left == mask));
+                assert_eq!(image, before);
+            }
+        }
+    }
+
+    #[test]
+    fn projected_corners_do_not_join_detached_patches() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(1.0, 1.0, 47.0, 44.0).to_path(0.1)),
+            panel: None,
+        };
+        let rect = Rect {
+            x: 12,
+            y: 12,
+            width: 24,
+            height: 21,
+        };
+        let mask = GrayImage::from_pixel(24, 21, Luma([255]));
+        let mut covered = GrayImage::new(48, 45);
+        imageops::replace(&mut covered, &mask, 12, 12);
+        // Two narrow patches of grain line up diagonally, but neither
+        // reaches the mask.
+        let mut image = RgbImage::from_fn(48, 45, |x, y| {
+            let grain = ((8..10).contains(&x) && (8..16).contains(&y))
+                || ((38..40).contains(&x) && (29..37).contains(&y));
+            Rgb([if grain { 200 } else { 194 }; 3])
+        });
+        let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+        assert!(matches!(result, Verdict::Filled(Fill::Color)));
     }
 
     #[test]
