@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use llguidance::api::TopLevelGrammar;
 use rig_core::{
     catalog::{ModelFacts, ModelSpec},
     completion::{
@@ -45,8 +46,8 @@ pub(crate) struct Prompt {
     pub(super) text: String,
     pub(super) images: Vec<Vec<u8>>,
     pub(super) sampling: Sampling,
-    pub(super) schema: Option<String>,
-    /// The reasoning the reply may write before the schema holds it.
+    pub(super) grammar: Option<TopLevelGrammar>,
+    /// The reasoning the reply may write before the grammar holds it.
     pub(super) answer_after: Option<Markers>,
     pub(super) parser: Parser,
 }
@@ -116,12 +117,12 @@ impl Wire for Gguf {
             (None, Some(_)) => Parser::default(),
             (None, None) => Parser::new(self.markup, tools, &text),
         };
-        let schema = request.output_schema.map(grammar).transpose()?;
+        let grammar = grammar(request.output_schema, self.spec().details.kind.as_deref());
         Ok(Prompt {
             text,
             images: conversation.images,
             sampling,
-            schema,
+            grammar,
             answer_after,
             parser,
         })
@@ -189,10 +190,13 @@ fn target(request: &mut CompletionRequest) -> Result<Option<String>, EncodeError
         .map_err(EncodeError::request)
 }
 
-/// `output`'s schema as the grammar llguidance compiles, with the compact
-/// separators in place of its default, which allows any whitespace between
-/// tokens.
-fn grammar(output: OutputSchema) -> Result<String, serde_json::Error> {
+/// A schema with compact separators, or free-form UTF-8 for OCR.
+fn grammar(output: Option<OutputSchema>, kind: Option<&str>) -> Option<TopLevelGrammar> {
+    let Some(output) = output else {
+        // A PaddleOCR token can be part of a character. Constrain the whole
+        // reply so it can span tokens but never start with a stray continuation.
+        return (kind == Some(crate::OCR)).then(|| TopLevelGrammar::from_regex("(?s:.*)"));
+    };
     let mut schema = output.schema.to_value();
     if let Some(schema) = schema.as_object_mut() {
         schema.entry("x-guidance").or_insert_with(|| {
@@ -203,7 +207,7 @@ fn grammar(output: OutputSchema) -> Result<String, serde_json::Error> {
             })
         });
     }
-    serde_json::to_string(&schema)
+    Some(TopLevelGrammar::from_json_schema(schema))
 }
 
 /// A tool as chat templates read it.
@@ -318,6 +322,35 @@ mod tests {
         markup::{FUNCTION_TAGS, MUSE},
         scripted::scripted,
     };
+
+    #[test]
+    fn ocr_grammar_keeps_split_characters_and_rejects_invalid_utf8() -> anyhow::Result<()> {
+        use llguidance::{Matcher, ParserFactory, toktrie::ApproximateTokEnv};
+
+        assert!(grammar(None, None).is_none());
+        let tokens = ApproximateTokEnv::single_byte_env();
+        let factory = ParserFactory::new_simple(&tokens)?;
+        let rule = grammar(None, Some(crate::OCR)).expect("an OCR grammar");
+        let mut matcher = Matcher::new(Ok(factory.create_parser(rule)?));
+        let eos = tokens.tok_trie().eos_token();
+        assert!(!matcher.compute_mask_or_eos()?.is_allowed(0x80));
+        for &byte in "“ɪˈpɪskəpəsi”\n駅<rt>えき</rt> Київ".as_bytes() {
+            let token = u32::from(byte);
+            assert_eq!(matcher.validate_tokens(&[token])?, 1);
+            matcher.consume_token(token)?;
+            if byte == 0xe2 {
+                let mask = matcher.compute_mask_or_eos()?;
+                assert!(!mask.is_allowed(eos));
+                assert!(!mask.is_allowed(u32::from(b'x')));
+                assert!(mask.is_allowed(0x80));
+            }
+        }
+        let mask = matcher.compute_mask_or_eos()?;
+        assert!(mask.is_allowed(eos));
+        assert!(!mask.is_allowed(0xc0));
+        assert_eq!(matcher.validate_tokens(&[0xed, 0xa0, 0x80])?, 1);
+        Ok(())
+    }
 
     fn tool() -> Arc<ToolDefinition> {
         Arc::new(ToolDefinition::new(

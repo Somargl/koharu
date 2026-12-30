@@ -53,8 +53,8 @@ pub(super) struct Job {
     pub(super) prompt: String,
     pub(super) images: Vec<Vec<u8>>,
     pub(super) sampling: Sampling,
-    pub(super) schema: Option<String>,
-    /// The reasoning the reply may write before `schema` holds it.
+    pub(super) grammar: Option<llguidance::api::TopLevelGrammar>,
+    /// The reasoning the reply may write before `grammar` holds it.
     pub(super) answer_after: Option<Markers>,
     pub(super) frames: UnboundedSender<Result<Step, ProviderError>>,
 }

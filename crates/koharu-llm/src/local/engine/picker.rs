@@ -152,9 +152,9 @@ impl Engine<'_> {
     /// How the reply to `job` picks its tokens after `history`.
     pub(super) fn picker(&mut self, job: &Job, history: &[LlamaToken]) -> Result<Picker> {
         let grammar = job
-            .schema
-            .as_deref()
-            .map(|schema| self.grammar(schema))
+            .grammar
+            .as_ref()
+            .map(|grammar| self.grammar(grammar))
             .transpose()?;
         let answer = Picker::sampled(&job.sampling, grammar, self.model, history)?;
         let Some(Markers { open, close }) = job.answer_after else {
@@ -169,9 +169,9 @@ impl Engine<'_> {
         })
     }
 
-    /// `schema` compiled for the model's vocabulary, whose grammar factory is
+    /// `grammar` compiled for the model's vocabulary, whose grammar factory is
     /// made once.
-    fn grammar(&mut self, schema: &str) -> Result<Matcher> {
+    fn grammar(&mut self, grammar: &TopLevelGrammar) -> Result<Matcher> {
         if self.grammars.is_none() {
             let tokens = LlamaSampler::llguidance_tok_env(self.model);
             self.grammars = Some(
@@ -179,11 +179,9 @@ impl Engine<'_> {
             );
         }
         let factory = self.grammars.as_ref().context("no grammar factory")?;
-        let grammar = TopLevelGrammar::from_tagged_str("json_schema", schema)
-            .context("couldn't compile the JSON schema")?;
         let parser = factory
-            .create_parser(grammar)
-            .context("couldn't compile the JSON schema")?;
+            .create_parser(grammar.clone())
+            .context("couldn't compile the output grammar")?;
         Ok(Matcher::new(Ok(parser)))
     }
 }

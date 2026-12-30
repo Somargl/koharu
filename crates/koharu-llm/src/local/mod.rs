@@ -328,7 +328,7 @@ impl Transport<Gguf> for Queue {
                 prompt: prompt.text,
                 images: prompt.images,
                 sampling: prompt.sampling,
-                schema: prompt.schema,
+                grammar: prompt.grammar,
                 answer_after: prompt.answer_after,
                 frames,
             })
