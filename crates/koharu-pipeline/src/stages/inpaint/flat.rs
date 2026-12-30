@@ -43,8 +43,6 @@ const PLAIN: u8 = 16;
 const DETAIL: u8 = PLAIN / 2;
 /// Ignore rounding noise when tracing thinner strokes across a mask.
 const STROKE: u8 = 2;
-/// The four neighbours already seen in scan order.
-const PRECEDING: [(i32, i32); 4] = [(-1, 0), (0, -1), (-1, -1), (1, -1)];
 /// The share of a lettering's mask that must lie inside its balloon.
 const INSIDE: f64 = 0.9;
 /// The most the ring may stray from its fit, on average, in any channel, to
@@ -150,7 +148,12 @@ impl<'a> Page<'a> {
     /// the tiers can rebuild what's around it.
     pub(super) fn fill(&mut self, rect: Rect, mask: &GrayImage, place: &Place) -> Verdict {
         let ring = self.around(rect, mask, RING);
-        if let Some(color) = self.plain(&ring, place.balloon.is_some()) {
+        let tolerance = if place.balloon.is_some() {
+            STROKE
+        } else {
+            PLAIN
+        };
+        if let Some(color) = self.plain(&ring, tolerance) {
             self.paint(masked(rect, mask), color);
             return Verdict::Filled(Fill::Color);
         }
@@ -209,34 +212,16 @@ impl<'a> Page<'a> {
     }
 
     /// The one colour all of `ring` is, if it is.
-    fn plain(&self, ring: &[(u32, u32)], balloon: bool) -> Option<[u8; 3]> {
+    fn plain(&self, ring: &[(u32, u32)], tolerance: u8) -> Option<[u8; 3]> {
         if ring.len() < RING_PIXELS {
             return None;
         }
         let colors = self.colors(ring);
         let median = median(&colors);
-        // Ignore isolated specks even when trimming a tight balloon would
-        // leave no ring. Adjoining marks may be a stroke or a change in shade.
-        let mut specks = HashSet::new();
-        let mut touching = false;
-        for (&(x, y), color) in ring.iter().zip(colors) {
-            let delta = (0..3).map(|i| color[i].abs_diff(median[i])).max()?;
-            if delta > PLAIN {
-                return None;
-            }
-            if balloon && delta > STROKE {
-                touching |= PRECEDING.iter().any(|&(dx, dy)| {
-                    x.checked_add_signed(dx)
-                        .zip(y.checked_add_signed(dy))
-                        .is_some_and(|point| specks.contains(&point))
-                });
-                specks.insert((x, y));
-                if touching && specks.len() >= RING as usize {
-                    return None;
-                }
-            }
-        }
-        Some(median)
+        colors
+            .iter()
+            .all(|color| (0..3).all(|i| color[i].abs_diff(median[i]) <= tolerance))
+            .then_some(median)
     }
 
     /// What `mask` over `rect` lies on, as the part of its `ring` that
@@ -250,22 +235,43 @@ impl<'a> Page<'a> {
         if (inside as f64) < INSIDE * all as f64 {
             return Paper::Art;
         }
-        ring.retain(|&(x, y)| reach.reads(x, y));
+        // Trimming the outline can leave too little paper in a tight balloon.
+        // Read right up to the edge only when the whole ring is low contrast.
+        let reads = |&(x, y): &(u32, u32)| reach.reads(x, y);
+        let holds = |&(x, y): &(u32, u32)| reach.holds(i64::from(x), i64::from(y));
+        let balloon = reach.balloon.is_some();
+        if balloon && !ring.iter().all(reads) && self.plain(&ring, PLAIN).is_some() {
+            if !ring.iter().all(holds) {
+                // Look for a stroke continuing outside, but choose the fill
+                // colour from inside alone. A line ending at the edge may
+                // leave only two aligned pixels on each side of the mask.
+                if matches!(self.classify(rect, &ring, RING as usize), Paper::Art) {
+                    return Paper::Art;
+                }
+                ring.retain(holds);
+                return self.classify(rect, &ring, 2);
+            }
+        } else {
+            ring.retain(reads);
+        }
+        self.classify(rect, &ring, if balloon { RING as usize } else { 0 })
+    }
+
+    /// A nonzero `run` also checks for aligned fragments in a balloon.
+    fn classify(&self, rect: Rect, ring: &[(u32, u32)], run: usize) -> Paper {
         if ring.len() < RING_PIXELS {
             return Paper::Unread;
         }
-        let colors = self.colors(&ring);
+        let colors = self.colors(ring);
         let median = median(&colors);
-        let flat = Stray::of(&ring, &colors, |_, _| median.map(f64::from));
+        let flat = Stray::of(ring, &colors, |_, _| median.map(f64::from));
         let plain = flat.mean < FLAT && flat.most <= LINE_CONTRAST;
-        if plain && (reach.balloon.is_none() || flat.most <= f64::from(STROKE)) {
+        if plain && (run == 0 || flat.most <= f64::from(STROKE)) {
             return Paper::Color(median);
         }
-        let plane = Plane::fit(&ring, &colors);
-        let smooth = Stray::of(&ring, &colors, |x, y| plane.at(x, y));
-        if reach.balloon.is_some()
-            && plane.detailed(rect, &ring, &colors, self.covered, smooth.mean)
-        {
+        let plane = Plane::fit(ring, &colors);
+        let smooth = Stray::of(ring, &colors, |x, y| plane.at(x, y));
+        if run != 0 && plane.detailed(rect, ring, &colors, self.covered, smooth.mean, run) {
             return Paper::Art;
         }
         if plain {
@@ -440,9 +446,9 @@ struct Fragment {
 
 impl Fragment {
     /// How far this fragment extends towards the other along the line through
-    /// their centres. A run of RING pixel centres spans RING - 1 pixels.
+    /// their centres. A run of n pixel centres spans n - 1 pixels.
     /// Allow half a pixel for rounding both along the line and across it.
-    fn reach(&self, direction: Vec2) -> Option<f64> {
+    fn reach(&self, direction: Vec2, run: usize) -> Option<f64> {
         let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
         for &point in &self.points {
             let delta = point - self.centre;
@@ -453,17 +459,18 @@ impl Fragment {
             lo = lo.min(t);
             hi = hi.max(t);
         }
-        (hi - lo >= f64::from(RING) - 1.5).then_some(hi)
+        (hi - lo >= run as f64 - 1.5).then_some(hi)
     }
 
-    fn crosses(&self, other: &Self, covered: &GrayImage) -> bool {
+    fn crosses(&self, other: &Self, covered: &GrayImage, run: usize) -> bool {
         let axis = other.centre - self.centre;
         let length = axis.length();
         if self.light != other.light || length < f64::from(RING) {
             return false;
         }
         let direction = axis / length;
-        let (Some(start), Some(end)) = (self.reach(direction), other.reach(-direction)) else {
+        let (Some(start), Some(end)) = (self.reach(direction, run), other.reach(-direction, run))
+        else {
             return false;
         };
         // Do not bridge exposed paper between unrelated fragments.
@@ -495,13 +502,17 @@ impl Plane {
         colors: &[[u8; 3]],
         covered: &GrayImage,
         noise: f64,
+        run: usize,
     ) -> bool {
         let mut marks = HashMap::new();
         let mut detail = 0;
         let mut strokes = Vec::new();
         // A thin line may be well below the threshold for broad artwork.
         // Require two channels to stand out against the local grain.
-        let threshold = (2.0 * noise).max(f64::from(STROKE));
+        // Short fragments need a little more contrast to rule out chance
+        // alignments of neighbouring grains in a clipped ring.
+        let factor = if run < RING as usize { 2.25 } else { 2.0 };
+        let threshold = (factor * noise).max(f64::from(STROKE));
         for (&(x, y), color) in ring.iter().zip(colors) {
             let fit = self.at(x, y);
             let mut mark = 0u8;
@@ -534,7 +545,7 @@ impl Plane {
             }
             marks.insert((x, y), mark);
         }
-        if strokes.len() < 2 * RING as usize {
+        if strokes.len() < 2 * run {
             return false;
         }
 
@@ -558,7 +569,7 @@ impl Plane {
             group.points.push(Vec2::new(f64::from(x), f64::from(y)));
         }
         // Bound the number of pairs on noisy scans, favouring larger fragments.
-        groups.retain(|group| group.points.len() >= RING as usize);
+        groups.retain(|group| group.points.len() >= run);
         groups.sort_by_key(|group| std::cmp::Reverse(group.points.len()));
         groups.truncate(32);
         for group in &mut groups {
@@ -567,7 +578,7 @@ impl Plane {
         groups.iter().enumerate().any(|(i, group)| {
             groups[..i]
                 .iter()
-                .any(|other| group.crosses(other, covered))
+                .any(|other| group.crosses(other, covered, run))
         })
     }
 
@@ -785,20 +796,83 @@ mod tests {
     }
 
     #[test]
-    fn scattered_specks_do_not_rule_out_plain_paper_in_a_tight_balloon() {
+    fn a_tight_balloon_tolerates_grain_and_touching_specks() {
         // Taking the outline off this balloon would leave no ring to read.
         let place = Place {
             balloon: Some(kurbo::Rect::new(17.0, 17.0, 33.0, 29.0).to_path(0.1)),
             panel: None,
         };
-        let (mut image, covered, rect, mask) = page(|_, _| [194; 3]);
-        for (x, y) in [(18, 22), (23, 18), (31, 23), (25, 27)] {
-            image.put_pixel(x, y, Rgb([182; 3]));
-        }
+        let (mut image, covered, rect, mask) =
+            page(|x, y| [191 + ((17 * x + 13 * y + x * y) % 7) as u8; 3]);
         image.put_pixel(25, 23, Rgb([0; 3]));
         let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
         assert!(matches!(result, Verdict::Filled(Fill::Color)));
-        assert_eq!(image.get_pixel(25, 23).0, [194; 3]);
+        assert!((191..=197).contains(&image.get_pixel(25, 23).0[0]));
+
+        for specks in [
+            [(18, 22), (23, 18), (31, 23), (25, 27)],
+            [(18, 22), (19, 22), (31, 23), (25, 27)],
+            [(18, 22), (19, 22), (18, 23), (19, 23)],
+        ] {
+            let (mut image, covered, rect, mask) = page(|_, _| [194; 3]);
+            for (x, y) in specks {
+                image.put_pixel(x, y, Rgb([182; 3]));
+            }
+            image.put_pixel(25, 23, Rgb([0; 3]));
+            let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+            assert!(matches!(result, Verdict::Filled(Fill::Color)), "{specks:?}");
+            assert_eq!(image.get_pixel(25, 23).0, [194; 3]);
+        }
+    }
+
+    #[test]
+    fn a_tight_balloon_reads_its_own_paper_and_short_strokes() {
+        for padding in 1..=6 {
+            let left = 20 - padding;
+            let right = 30 + padding;
+            let top = 20 - padding;
+            let bottom = 26 + padding;
+            let place = Place {
+                balloon: Some(
+                    kurbo::Rect::new(
+                        f64::from(left),
+                        f64::from(top),
+                        f64::from(right),
+                        f64::from(bottom),
+                    )
+                    .to_path(0.1),
+                ),
+                panel: None,
+            };
+            let (mut image, covered, rect, mask) = page(|x, y| {
+                let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
+                [if inside { 194 } else { 202 }; 3]
+            });
+            image.put_pixel(25, 23, Rgb([0; 3]));
+            let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+            assert!(matches!(result, Verdict::Filled(Fill::Color)));
+            assert_eq!(image.get_pixel(25, 23).0, [194; 3]);
+
+            // With a single pixel of paper the stroke continues outside.
+            // Otherwise it stops at the outline.
+            for degrees in [0., 30., 90., 150.] {
+                let (sin, cos) = f64::to_radians(degrees).sin_cos();
+                let (mut image, covered, rect, mask) = page(|x, y| {
+                    let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
+                    let distance = (f64::from(y) - 23.0) * cos - (f64::from(x) - 25.0) * sin;
+                    let stroke = distance.abs() <= 0.5 && (padding == 1 || inside);
+                    [if stroke { 190 } else { 194 }; 3]
+                });
+                image.put_pixel(25, 23, Rgb([0; 3]));
+                let before = image.clone();
+                let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+                assert!(
+                    matches!(result, Verdict::Model(left) if left == mask),
+                    "{padding}px {degrees}°"
+                );
+                assert_eq!(image, before);
+            }
+        }
     }
 
     /// A white balloon shaded at its right, its line from x 97 to 100: a
