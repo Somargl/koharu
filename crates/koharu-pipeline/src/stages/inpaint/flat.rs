@@ -146,12 +146,7 @@ impl<'a> Page<'a> {
     /// the tiers can rebuild what's around it.
     pub(super) fn fill(&mut self, rect: Rect, mask: &GrayImage, place: &Place) -> Verdict {
         let ring = self.around(rect, mask, RING);
-        let tolerance = if place.balloon.is_some() {
-            DETAIL
-        } else {
-            PLAIN
-        };
-        if let Some(color) = self.plain(&ring, tolerance) {
+        if let Some(color) = self.plain(&ring, place.balloon.is_some()) {
             self.paint(masked(rect, mask), color);
             return Verdict::Filled(Fill::Color);
         }
@@ -210,16 +205,26 @@ impl<'a> Page<'a> {
     }
 
     /// The one colour all of `ring` is, if it is.
-    fn plain(&self, ring: &[(u32, u32)], tolerance: u8) -> Option<[u8; 3]> {
+    fn plain(&self, ring: &[(u32, u32)], balloon: bool) -> Option<[u8; 3]> {
         if ring.len() < RING_PIXELS {
             return None;
         }
         let colors = self.colors(ring);
         let median = median(&colors);
-        colors
-            .iter()
-            .all(|color| (0..3).all(|at| color[at].abs_diff(median[at]) <= tolerance))
-            .then_some(median)
+        // A few specks cannot form a line. Keep reading the whole ring in
+        // that case, even when a tight balloon would leave none of it.
+        let mut stray = 0;
+        for color in colors {
+            let delta = (0..3).map(|i| color[i].abs_diff(median[i])).max()?;
+            if delta > PLAIN {
+                return None;
+            }
+            stray += u32::from(balloon && delta > DETAIL);
+            if stray == RING {
+                return None;
+            }
+        }
+        Some(median)
     }
 
     /// What `mask` over `rect` lies on, as the part of its `ring` that
@@ -245,7 +250,7 @@ impl<'a> Page<'a> {
             return Paper::Color(median);
         }
         let plane = Plane::fit(&ring, &colors);
-        if reach.balloon.is_some() && plane.detailed(&ring, &colors) {
+        if reach.balloon.is_some() && plane.detailed(&ring, &colors, self.covered) {
             return Paper::Art;
         }
         if plain {
@@ -420,11 +425,9 @@ struct Plane {
 
 impl Plane {
     /// Look for sustained deviations from a gradient inside the balloon.
-    /// Five adjacent ring pixels must stray to the same side in the same
-    /// channel. Require that on at least 5% of the ring to discount specks
-    /// and grain. The ring is in scan order, with masked pixels and the
-    /// outline left out.
-    fn detailed(&self, ring: &[(u32, u32)], colors: &[[u8; 3]]) -> bool {
+    /// Count runs past a ring's width in the same channel and direction,
+    /// or a line meeting the mask on both sides. The ring is in scan order.
+    fn detailed(&self, ring: &[(u32, u32)], colors: &[[u8; 3]], covered: &GrayImage) -> bool {
         let mut marks = HashMap::new();
         let mut detail = 0;
         for (&(x, y), color) in ring.iter().zip(colors) {
@@ -440,10 +443,36 @@ impl Plane {
             if mark == 0 {
                 continue;
             }
-            let at = |x, y| marks.get(&(x, y)).copied().unwrap_or(0);
-            if (x >= 4 && (1..=4).fold(mark, |bits, i| bits & at(x - i, y)) != 0)
-                || (y >= 4 && (1..=4).fold(mark, |bits, i| bits & at(x, y - i)) != 0)
-            {
+            let mut sustained = false;
+            for (dx, dy, limit) in [(1, 0, x), (0, 1, y)] {
+                if limit < RING {
+                    continue;
+                }
+                let at = |i| (x - dx * i, y - dy * i);
+                let common = |bits, i| bits & marks.get(&at(i)).copied().unwrap_or(0);
+                let run = (1..RING).fold(mark, common);
+                if common(run, RING) != 0 {
+                    sustained = true;
+                    continue;
+                }
+                // A line crossing the lettering has only a ring's width
+                // on each side. With so few samples, require agreement in
+                // two channels to avoid joining specks of colour noise.
+                if run.count_ones() < 2 {
+                    continue;
+                }
+                let mut far = RING;
+                while far <= limit && covered[at(far)].0[0] != 0 {
+                    far += 1;
+                }
+                if far > RING
+                    && far + RING <= limit + 1
+                    && (far..far + RING).fold(run, common).count_ones() >= 2
+                {
+                    return true;
+                }
+            }
+            if sustained {
                 detail += 1;
                 if detail >= ring.len().div_ceil(20).max(3) {
                     return true;
@@ -553,16 +582,9 @@ mod tests {
             balloon: Some(kurbo::Rect::new(5.0, 5.0, 55.0, 45.0).to_path(0.1)),
             panel: None,
         };
-        // Two faint lines on grey paper. The first passes the whole ring's
-        // tolerance, the second the mean and peak tests inside the balloon.
-        for contrast in [12, 24] {
+        let check = |contrast: u8, line: fn(u32, u32) -> bool| {
             let (mut image, covered, rect, mask) = page(|x, y| {
-                let line = if contrast == 12 {
-                    matches!(y, 17 | 28)
-                } else {
-                    matches!(x, 17 | 32)
-                };
-                let shade = if line { contrast } else { 0 };
+                let shade = if line(x, y) { contrast } else { 0 };
                 [193 - shade, 194 - shade, 195 - shade]
             });
             image.put_pixel(25, 23, Rgb([0; 3]));
@@ -570,7 +592,14 @@ mod tests {
             let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
             assert!(matches!(result, Verdict::Model(left) if left == mask));
             assert_eq!(image, before);
-        }
+        };
+        // The first passes the whole ring's tolerance, the second the
+        // mean and peak tests inside the balloon.
+        check(12, |_, y| matches!(y, 17 | 28));
+        check(24, |x, _| matches!(x, 17 | 32));
+        // A line crossing the mask shows only four pixels on each side.
+        check(12, |_, y| y == 23);
+        check(12, |x, _| x == 25);
     }
 
     #[test]
@@ -591,6 +620,21 @@ mod tests {
         let (mut image, covered, rect, mask) = page(|x, _| [(60 + 3 * x) as u8; 3]);
         let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
         assert!(matches!(result, Verdict::Filled(Fill::Smooth)));
+    }
+
+    #[test]
+    fn a_speck_does_not_rule_out_plain_paper_in_a_tight_balloon() {
+        // Taking the outline off this balloon would leave no ring to read.
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(17.0, 17.0, 33.0, 29.0).to_path(0.1)),
+            panel: None,
+        };
+        let (mut image, covered, rect, mask) = page(|_, _| [194; 3]);
+        image.put_pixel(18, 22, Rgb([182; 3]));
+        image.put_pixel(25, 23, Rgb([0; 3]));
+        let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+        assert!(matches!(result, Verdict::Filled(Fill::Color)));
+        assert_eq!(image.get_pixel(25, 23).0, [194; 3]);
     }
 
     /// A white balloon shaded at its right, its line from x 97 to 100: a
