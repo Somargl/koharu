@@ -243,18 +243,128 @@ impl<'a> Page<'a> {
         if balloon && !ring.iter().all(reads) && self.plain(&ring, PLAIN).is_some() {
             if !ring.iter().all(holds) {
                 // Look for a stroke continuing outside, but choose the fill
-                // colour from inside alone. A line ending at the edge may
-                // leave only two aligned pixels on each side of the mask.
+                // colour from inside alone. Even a stroke too short for
+                // the fragment check can reach the outline on both sides.
                 if matches!(self.classify(rect, &ring, RING as usize), Paper::Art) {
                     return Paper::Art;
                 }
                 ring.retain(holds);
-                return self.classify(rect, &ring, 2);
+                let paper = self.classify(rect, &ring, 2);
+                if let Paper::Color(color) = paper
+                    && self.clipped_stroke(rect, mask, reach, &ring, color)
+                {
+                    return Paper::Art;
+                }
+                return paper;
             }
         } else {
             ring.retain(reads);
         }
         self.classify(rect, &ring, if balloon { RING as usize } else { 0 })
+    }
+
+    /// A stroke can be cut down to one pixel at either end by the outline.
+    /// Only consider two compact marks of the same colour on quiet paper.
+    fn clipped_stroke(
+        &self,
+        rect: Rect,
+        mask: &GrayImage,
+        reach: &Reach,
+        ring: &[(u32, u32)],
+        paper: [u8; 3],
+    ) -> bool {
+        let distance =
+            |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+        // Use the strongest mark as the ink sample. As for longer strokes,
+        // at least two channels must stand out from the paper.
+        let Some(ink) = ring
+            .iter()
+            .map(|&p| self.image[p].0)
+            .max_by_key(|&c| distance(c, paper))
+        else {
+            return false;
+        };
+        if (0..3)
+            .filter(|&i| ink[i].abs_diff(paper[i]) > STROKE)
+            .count()
+            < 2
+        {
+            return false;
+        }
+        // A few marks can shift the median on a very narrow strip.
+        // Centre the background band on the range away from the stroke.
+        let mut lo = paper;
+        let mut hi = paper;
+        for &p in ring {
+            let c = self.image[p].0;
+            if distance(c, paper) < distance(c, ink) {
+                for i in 0..3 {
+                    lo[i] = lo[i].min(c[i]);
+                    hi[i] = hi[i].max(c[i]);
+                }
+            }
+        }
+        // Equally strong deviations on the paper side leave no distinct ink.
+        if distance(lo, paper).max(distance(hi, paper)) >= distance(ink, paper) {
+            return false;
+        }
+        let paper = std::array::from_fn(|i| lo[i].midpoint(hi[i]));
+        let mut tips = Vec::new();
+        for &(x, y) in ring {
+            let pixel = self.image[(x, y)].0;
+            if distance(pixel, paper) <= STROKE {
+                continue;
+            }
+            // At most a ring's width of ink at either end.
+            if distance(pixel, ink) > STROKE || tips.len() == 2 * RING as usize {
+                return false;
+            }
+            tips.push(Vec2::new(f64::from(x), f64::from(y)));
+        }
+
+        // The next step out must leave the balloon on both sides. A step
+        // in must enter this mask, with no exposed paper across the gap.
+        let covered = |p: Vec2| {
+            let (x, y) = (p.x as u32, p.y as u32);
+            if !inside(rect, x, y) || mask[(x - rect.x as u32, y - rect.y as u32)][0] == 0 {
+                return false;
+            }
+            // A grown mask may still show plain paper just inside the
+            // gap. Accept a matching stroke or lettering obscuring it.
+            let pixel = self.image[(x, y)].0;
+            distance(pixel, paper) > PLAIN || distance(pixel, ink) <= STROKE
+        };
+        for (i, &a) in tips.iter().enumerate() {
+            for &b in &tips[..i] {
+                let axis = b - a;
+                let steps = axis.x.abs().max(axis.y.abs()) as u32;
+                // Allow a pixel for rounding the ends of an oblique stroke.
+                let length = axis.length();
+                if steps < RING
+                    || tips.iter().any(|&p| {
+                        (p - a).cross(axis).abs() > length
+                            || (p - a).length().min((p - b).length()) >= f64::from(RING)
+                    })
+                {
+                    continue;
+                }
+                let dx = (axis.x as i64).signum();
+                let dy = (axis.y as i64).signum();
+                if reach.holds(a.x as i64 - dx, a.y as i64 - dy)
+                    || reach.holds(b.x as i64 + dx, b.y as i64 + dy)
+                {
+                    continue;
+                }
+                // Check every row or column along the longer axis.
+                if (1..steps).all(|j| {
+                    let p = a + axis * f64::from(j) / f64::from(steps);
+                    covered(p.floor()) || covered(p.ceil())
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// A nonzero `run` also checks for aligned fragments in a balloon.
@@ -826,6 +936,61 @@ mod tests {
     }
 
     #[test]
+    fn a_single_pixel_of_stroke_on_each_side_of_the_mask() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(19.0, 19.0, 31.0, 27.0).to_path(0.1)),
+            panel: None,
+        };
+        let ink = [190, 198, 190];
+        for (a, b, other, opaque, line) in [
+            ((19, 22), (30, 22), ink, true, true),
+            ((21, 19), (27, 26), ink, true, true),
+            // Same edge, opposite polarity, a different colour, and
+            // matching specks separated by paper inside a grown mask.
+            ((19, 20), (19, 25), ink, true, false),
+            ((19, 22), (30, 22), [198, 190, 198], true, false),
+            ((19, 22), (30, 22), [190; 3], true, false),
+            ((19, 22), (30, 22), ink, false, false),
+        ] {
+            let (mut image, covered, rect, mask) = page(|_, _| [194; 3]);
+            for point in masked(rect, &mask) {
+                if opaque || point == (25, 23) {
+                    image[point] = Rgb([0; 3]);
+                }
+            }
+            image[a] = Rgb(ink);
+            image[b] = Rgb(other);
+            let before = image.clone();
+            let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+            if line {
+                assert!(matches!(result, Verdict::Model(left) if left == mask));
+                assert_eq!(image, before);
+            } else {
+                assert!(matches!(result, Verdict::Filled(Fill::Color)));
+                assert_eq!(image.get_pixel(25, 23).0, [194; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn equally_strong_grain_rules_out_a_pair_of_single_pixels() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(19.0, 19.0, 31.0, 27.0).to_path(0.1)),
+            panel: None,
+        };
+        let (mut image, covered, rect, mask) = page(|_, _| [194; 3]);
+        for point in masked(rect, &mask) {
+            image[point] = Rgb([0; 3]);
+        }
+        image[(24, 19)] = Rgb([191; 3]);
+        image[(19, 22)] = Rgb([197; 3]);
+        image[(30, 22)] = Rgb([197; 3]);
+        let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+        assert!(matches!(result, Verdict::Filled(Fill::Color)));
+        assert_eq!(image[(25, 23)].0, [194; 3]);
+    }
+
+    #[test]
     fn a_tight_balloon_reads_its_own_paper_and_short_strokes() {
         for padding in 1..=6 {
             let left = 20 - padding;
@@ -853,14 +1018,12 @@ mod tests {
             assert!(matches!(result, Verdict::Filled(Fill::Color)));
             assert_eq!(image.get_pixel(25, 23).0, [194; 3]);
 
-            // With a single pixel of paper the stroke continues outside.
-            // Otherwise it stops at the outline.
             for degrees in [0., 30., 90., 150.] {
                 let (sin, cos) = f64::to_radians(degrees).sin_cos();
                 let (mut image, covered, rect, mask) = page(|x, y| {
                     let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
                     let distance = (f64::from(y) - 23.0) * cos - (f64::from(x) - 25.0) * sin;
-                    let stroke = distance.abs() <= 0.5 && (padding == 1 || inside);
+                    let stroke = distance.abs() <= 0.5 && inside;
                     [if stroke { 190 } else { 194 }; 3]
                 });
                 image.put_pixel(25, 23, Rgb([0; 3]));
