@@ -277,14 +277,47 @@ impl<'a> Page<'a> {
             RING as usize
         };
         let area = clipped.as_deref().unwrap_or(&ring);
-        let paper = self.classify(rect, area, run);
-        if let Paper::Color(color) = paper
-            && balloon
-            && self.faint_stroke(rect, mask, reach, area, &ring, color)
-        {
-            return Paper::Art;
+        self.classify(rect, area, run, |color| {
+            self.faint_stroke(rect, mask, reach, area, &ring, color)
+        })
+    }
+
+    /// In fine printed grain, neighbouring pixels change often but
+    /// stay closer to each other than to the fitted paper. Random
+    /// noise changes faster, and plain paper has few small steps.
+    fn printed(&self, ring: &[(u32, u32)], noise: f64) -> bool {
+        let (mut count, mut small, mut sum) = (0, 0, 0.);
+        for &(x, y) in ring {
+            for (i, j) in [(x + 1, y), (x, y + 1)] {
+                if self
+                    .covered
+                    .get_pixel_checked(i, j)
+                    .is_some_and(|p| p[0] == 0)
+                {
+                    let step = distance(self.image[(x, y)].0, self.image[(i, j)].0);
+                    count += 1;
+                    small += usize::from((1..=STROKE).contains(&step));
+                    sum += f64::from(step);
+                }
+            }
         }
-        paper
+        small * 6 >= count && sum < count as f64 * noise
+    }
+
+    /// Test a fine stroke against the paper on either side. Never
+    /// use a masked glyph to establish contrast.
+    fn ridge(&self, x: u32, y: u32, channel: usize) -> f64 {
+        let sample = |dx, dy| {
+            let (i, j) = (x.checked_add_signed(dx)?, y.checked_add_signed(dy)?);
+            (self.covered.get_pixel_checked(i, j)?[0] == 0)
+                .then(|| f64::from(self.image[(i, j)][channel]))
+        };
+        let center = f64::from(self.image[(x, y)][channel]);
+        [(1, 0), (0, 1), (1, 1), (1, -1)]
+            .into_iter()
+            .filter_map(|(dx, dy)| Some(center - (sample(dx, dy)? + sample(-dx, -dy)?) / 2.))
+            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.)
     }
 
     /// Trim the tails so a narrow stroke cannot set its own noise threshold.
@@ -671,7 +704,13 @@ impl<'a> Page<'a> {
     }
 
     /// A nonzero `run` also checks for aligned fragments in a balloon.
-    fn classify(&self, rect: Rect, ring: &[(u32, u32)], run: usize) -> Paper {
+    fn classify(
+        &self,
+        rect: Rect,
+        ring: &[(u32, u32)],
+        run: usize,
+        faint: impl FnOnce([u8; 3]) -> bool,
+    ) -> Paper {
         if ring.len() < RING_PIXELS {
             return Paper::Unread;
         }
@@ -679,16 +718,27 @@ impl<'a> Page<'a> {
         let median = median(&colors);
         let flat = Stray::of(ring, &colors, |_, _| median.map(f64::from));
         let plain = flat.mean < FLAT && flat.most <= LINE_CONTRAST;
+        let paper = |printed| {
+            if run != 0 && !printed && faint(median) {
+                Paper::Art
+            } else {
+                Paper::Color(median)
+            }
+        };
         if plain && (run == 0 || flat.most <= f64::from(STROKE)) {
-            return Paper::Color(median);
+            return paper(false);
         }
         let plane = Plane::fit(ring, &colors);
         let smooth = Stray::of(ring, &colors, |x, y| plane.at(x, y));
-        if run != 0 && plane.detailed(rect, ring, &colors, self.covered, smooth.mean, run) {
+        let printed = run == RING as usize
+            && plain
+            && flat.most <= f64::from(2 * PLAIN)
+            && self.printed(ring, smooth.mean);
+        if run != 0 && plane.detailed(rect, ring, &colors, self, (smooth.mean, printed), run) {
             return Paper::Art;
         }
         if plain {
-            return Paper::Color(median);
+            return paper(printed);
         }
         if smooth.mean < FLAT && smooth.most <= LINE_CONTRAST {
             return Paper::Smooth;
@@ -939,10 +989,11 @@ impl Plane {
         rect: Rect,
         ring: &[(u32, u32)],
         colors: &[[u8; 3]],
-        covered: &GrayImage,
-        noise: f64,
+        page: &Page,
+        (noise, printed): (f64, bool),
         run: usize,
     ) -> bool {
+        let covered = page.covered;
         let mut marks = HashMap::new();
         let mut detail = 0;
         let mut strokes = Vec::new();
@@ -950,8 +1001,15 @@ impl Plane {
         // Require two channels to stand out against the local grain.
         // Short fragments need a little more contrast to rule out chance
         // alignments of neighbouring grains in a clipped ring.
-        let factor = if run < RING as usize { 2.25 } else { 2.0 };
-        let threshold = (factor * noise).max(f64::from(STROKE));
+        let factor = if printed {
+            5.0
+        } else if run < RING as usize {
+            2.25
+        } else {
+            2.0
+        };
+        let threshold =
+            (factor * noise).max(f64::from(if printed { DETAIL + STROKE } else { STROKE }));
         for (&(x, y), color) in ring.iter().zip(colors) {
             let fit = self.at(x, y);
             let mut mark = 0u8;
@@ -960,6 +1018,18 @@ impl Plane {
                 let residual = f64::from(color[i]) - fit[i];
                 if residual.abs() > threshold {
                     votes[usize::from(residual > 0.0)] += 1;
+                } else if printed {
+                    // Grain produces connected patches on either side of
+                    // a mask. A weak stroke also stands out from its flanks.
+                    let ridge = page.ridge(x, y, i);
+                    // Accept a borderline ridge only near the fitted
+                    // paper level, away from strong patches of grain.
+                    let limit = f64::from(STROKE + 1);
+                    if ridge.abs() > limit
+                        || (ridge.abs() == limit && residual.abs() <= f64::from(STROKE))
+                    {
+                        votes[usize::from(ridge > 0.)] += 1;
+                    }
                 }
                 if residual.abs() > f64::from(DETAIL) {
                     mark |= 1 << (2 * i + usize::from(residual > 0.0));
@@ -1277,6 +1347,33 @@ mod tests {
         let (mut image, covered, rect, mask) = page(|x, _| [(60 + 3 * x) as u8; 3]);
         let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
         assert!(matches!(result, Verdict::Filled(Fill::Smooth)));
+    }
+
+    #[test]
+    fn printed_grain_does_not_hide_a_faint_crossing() {
+        let place = Place {
+            balloon: Some(kurbo::Rect::new(5.0, 5.0, 55.0, 45.0).to_path(0.1)),
+            panel: None,
+        };
+        // A diagonal screen leaves aligned fragments on both sides
+        // of the same opaque lettering, even without the stroke.
+        for contrast in [0, 4, 8] {
+            let (mut image, covered, rect, mask) = page(|x, y| {
+                let paper = 194 + ((x + y) % 8).min(3) as u8;
+                [if y == 23 { paper - contrast } else { paper }; 3]
+            });
+            for point in masked(rect, &mask) {
+                image[point] = Rgb([0; 3]);
+            }
+            let before = image.clone();
+            let result = Page::new(&mut image, &covered).fill(rect, &mask, &place);
+            if contrast == 0 {
+                assert!(matches!(result, Verdict::Filled(Fill::Color)));
+            } else {
+                assert!(matches!(result, Verdict::Model(left) if left == mask));
+                assert_eq!(image, before);
+            }
+        }
     }
 
     #[test]

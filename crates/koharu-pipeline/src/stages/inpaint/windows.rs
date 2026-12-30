@@ -18,6 +18,8 @@ const MOST: i64 = 1 << 20;
 pub(super) struct Region {
     pub(super) rect: Rect,
     pub(super) panel: Option<Rect>,
+    /// The entire mask of a lettering in a balloon, not a stray piece.
+    pub(super) balloon: bool,
 }
 
 /// A window the model redraws, and the regions it redraws in it.
@@ -189,20 +191,24 @@ mod tests {
             Region {
                 rect: rect(100, 100, 50, 80),
                 panel: left,
+                balloon: false,
             },
             Region {
                 rect: rect(200, 150, 40, 60),
                 panel: left,
+                balloon: false,
             },
             // Close by, but across the panel's edge: a window of its own.
             Region {
                 rect: rect(1050, 100, 50, 80),
                 panel: right,
+                balloon: false,
             },
             // Lower in the left panel: merging would pass a megapixel.
             Region {
                 rect: rect(100, 600, 900, 400),
                 panel: left,
+                balloon: false,
             },
         ];
         let windows: Vec<Rect> = plan(&regions, 2000, 2000, u32::MAX)

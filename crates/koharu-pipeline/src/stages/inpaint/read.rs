@@ -59,7 +59,11 @@ pub(super) fn area(member: &Member, area: &Area) -> Result<Option<Work>> {
     Ok(Some(Work {
         image,
         mask,
-        regions: vec![Region { rect, panel: None }],
+        regions: vec![Region {
+            rect,
+            panel: None,
+            balloon: false,
+        }],
         target: Target::Area { rect, mask: limit },
         windows: Vec::new(),
     }))
@@ -138,6 +142,7 @@ fn tiers(
         regions.push(Region {
             rect: cleanup.rect,
             panel: place.panel,
+            balloon: place.balloon.is_some() && redrawn == cleanup.mask,
         });
     }
     (mask, regions)
